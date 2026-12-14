@@ -54,15 +54,43 @@ export async function buildInpaintWorkflow({
    * 提交到 ComfyUI 会报 `value_not_in_list: '{{VAE_NAME}}' not in [...]`。
    */
   const n1 = wf['1'];
-  if (n1?.class_type === 'UNETLoader') n1.inputs.unet_name = unetName;
-  const n2 = wf['2'];
-  if (n2?.class_type === 'CLIPLoader') n2.inputs.clip_name = clipName;
-  const n3 = wf['3'];
-  if (n3?.class_type === 'VAELoader') n3.inputs.vae_name = vaeName;
+  /**
+   * ⚠️ 模板节点类型不符时必须**报错**，不能静默跳过。
+   *    这条链路走 `runWorkflow({ map: {} })`，占位符没人替换 —— 一旦跳过赋值，
+   *    提交上去的就是字面量 `{{VAE_NAME}}`，ComfyUI 回
+   *    `value_not_in_list: '{{VAE_NAME}}' not in [...]`，错误指向"模型列表"
+   *    而不是"模板被改坏了"，用户完全查不到根因。
+   */
+  const expectNode = (id, want) => {
+    const n = wf[id];
+    if (n?.class_type !== want) {
+      const e = new Error(
+        `WORKFLOW_SHAPE_CHANGED: 节点 ${id} 应为 ${want}，实际 ${n?.class_type ?? '缺失'}。`
+        + 'data/workflows/h3-image.json 被改动过，请还原模板。',
+      );
+      e.code = 'WORKFLOW_SHAPE_CHANGED';
+      throw e;
+    }
+    return n;
+  };
+  expectNode('1', 'UNETLoader').inputs.unet_name = unetName;
+  expectNode('2', 'CLIPLoader').inputs.clip_name = clipName;
+  expectNode('3', 'VAELoader').inputs.vae_name = vaeName;
 
   const isCrop = req.mode === 'crop';
   const cropRes = req.crop.baseResolution;
   const steps = effectiveImageSteps(cfg, { forInpaint: true });
+
+  /**
+   * 羽化带宽必须按**实际采样长边**缩放，不是 baseResolution。
+   *
+   * `cropSampleEdge()` 会用 `maxCrop` 给采样画布封顶：用户选 1280 档、
+   * maxCrop=512 时，实际画布只有 512，但按 1280 算出来的羽化半径是 31px ——
+   * 占画布 12%，正是本文件上面论证过的"贴边选区一圈矩形过渡带"。
+   * 早期实现在 `:297` 才算出 sampleEdge，羽化用的是 `:147` 的 cropRes（实测）。
+   */
+  const sampleEdge = isCrop ? cropSampleEdge(cropRes, req.crop.maxCrop) : null;
+  const growPx = INPAINT_GROW;
 
   /**
    * 分级重绘（mask 灰度 = 逐区域去噪强度）。
@@ -144,7 +172,7 @@ export async function buildInpaintWorkflow({
    * 14869 px 的笔画在 radius=28 下膨胀到 131051 px、平均强度只剩 0.37，
    * 模型的 noise mask 近乎半透明，重绘结果几乎不可见。
    */
-  const featherRes = isCrop ? cropRes : (req.sourceDims?.w ?? INPAINT_BLUR_REF_RES);
+  const featherRes = isCrop ? sampleEdge : (req.sourceDims?.w ?? INPAINT_BLUR_REF_RES);
   const feather = featherFor(
     featherRes,
     isCrop ? { strokePixels: req.crop?.strokePixels, bbox: req.crop?.bbox } : null,
@@ -164,7 +192,6 @@ export async function buildInpaintWorkflow({
     radius: Math.max(1, Math.min(31, Math.round(feather.radius * featherScale))),
     sigma: Math.max(0.1, Math.min(10.0, Number((feather.sigma * featherScale).toFixed(1)))),
   };
-  const growPx = INPAINT_GROW;
 
   let modelOutForScheduler = modelOut;
   let latFrom;
@@ -196,7 +223,8 @@ export async function buildInpaintWorkflow({
     gradedLevel: graded ? { id: req.gradedLevel?.id ?? null, mask: gradedValue } : null,
     skipGrow: graded,
     maskPath: '',
-    grow: growPx,
+    /** 分级链路没有 GrowMask 节点，报 16 会让排障时误判"外扩了 16px" */
+    grow: graded ? 0 : growPx,
     /** crop：采样画布长边与（估算的）实际画布；full：就是源图画布 */
     sampleEdge: null,
     sampleCanvas: null,
@@ -296,7 +324,15 @@ export async function buildInpaintWorkflow({
 
     const sampleEdge = cropSampleEdge(cropRes, req.crop.maxCrop);
     applied.sampleEdge = sampleEdge;
-    applied.sampleCanvas = sampleCanvasFor(req.crop.bbox ?? req.crop.sampleBlock ?? {}, sampleEdge);
+    /**
+     * ⚠️ 用 `req.crop.sampleCanvas`（由 `resolveCropResolution` 按**含 padding 的
+     *    裁剪块**算出），而不是这里按 bbox 重算：
+     *    bbox 33×33 + padding=256 时，前者是 768²，后者是唯一按 bbox 算的错值 ——
+     *    同一个请求的"提交摘要 cropSampleCanvas"与"执行结果 meta.sampleCanvas"
+     *    会变成两个数，而 meta 正是排障用的那个（实测）。
+     */
+    applied.sampleCanvas = req.crop.sampleCanvas
+      ?? sampleCanvasFor(req.crop.sampleBlock ?? req.crop.bbox ?? {}, sampleEdge);
   } else {
     /* ---------- 全图 latent 混合 ---------- */
     wf['30'] = { class_type: 'VAEEncode', inputs: { pixels: ['20', 0], vae: ['3', 0] } };
@@ -320,7 +356,12 @@ export async function buildInpaintWorkflow({
     maskFrom = ['75', 0];
     condW = 0;   // 0 = 沿用源图尺寸
     condH = 0;
-    if (req.sourceDims) applied.sampleCanvas = { ...req.sourceDims };
+    /**
+     * full 模式的真实采样画布：`fullCanvasTrim` 放行后 VAE 会把画布居中裁到
+     * `canvasTrim.safe`；报未裁剪的源图尺寸会让"产物为什么小了 8px"查不出原因。
+     */
+    if (req.canvasTrim?.safe) applied.sampleCanvas = { ...req.canvasTrim.safe };
+    else if (req.sourceDims) applied.sampleCanvas = { ...req.sourceDims };
   }
 
   /* ---------------- 条件 ---------------- */

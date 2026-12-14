@@ -440,6 +440,28 @@ function toDataRel(abs, cfg) {
 export const MAX_STYLE_ANCHORS = 2;
 
 /**
+ * 删除 `tmp-inline/` 下的临时图（**只删这个目录**）。
+ *
+ * 内联 dataURL（局部重绘的 mask、画布传的裁切图）会被落盘到
+ * `<dataDir>/tmp-inline/<hash>.<ext>`，复盘时没人清理就只进不出。
+ * 这里把"该目录之外一律不动"做成硬判据 —— 素材库里的图绝不能因为
+ * 一次清理调用被误删。
+ *
+ * @param {string} abs 绝对路径
+ * @param {object} [cfg]
+ * @returns {boolean} 是否真的删掉了
+ */
+export function deleteIfTemporary(abs, cfg = loadConfig()) {
+  const dataDir = String(cfg?.dataDir || '');
+  if (!dataDir || !abs) return false;
+  const tmpDir = path.resolve(dataDir, 'tmp-inline');
+  const target = path.resolve(String(abs));
+  const rel = path.relative(tmpDir, target);
+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return false;
+  try { fs.unlinkSync(target); return true; } catch { return false; }
+}
+
+/**
  * 把画风锚解析后拼到参考图列表**末尾**。
  *
  * @param {Array<{abs:string, rel:string, index:number}>} refs  已解析的编辑/参考图

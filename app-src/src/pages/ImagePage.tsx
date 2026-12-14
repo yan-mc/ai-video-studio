@@ -18,7 +18,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { useProjectStore } from '../store';
 import { api, uploadAsset, describeError } from '../api/client';
-import type { ImageMetaPayload, ImageProgressJob } from '../api/types';
+import type { ImageMetaPayload, ImageProgressJob, ImageSourceInfo } from '../api/types';
 import { ImageLoraPicker, type ImageLoraChoice } from '../components/ImageLoraPicker';
 import { InpaintPanel } from '../components/InpaintPanel';
 import {
@@ -46,6 +46,24 @@ export function ImagePage() {
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
+
+  /**
+   * 当前 AI 源。
+   *
+   * 这是 v4.2 新增的维度：同一套表单可以打到「本机 H3-Image」或任意外接 API。
+   * 源的**能力差异**（LoRA / 局部重绘 / 参考图上限 / 尺寸表达）由后端
+   * `meta.sources[].capabilities` 声明，前端据此**隐藏**不支持的控件 ——
+   * 而不是让用户填了以后被静默忽略。
+   */
+  const [sourceId, setSourceId] = useState('h3-image');
+  /**
+   * 按需模型名（外接源）。
+   *
+   * 一条 baseUrl 常常同时挂多家模型 —— 例如中转站的
+   * `/v1/images/generations` 上既有 `seedream-5-5-261028` 也有
+   * `gemini-3-pro-image`。用一个下拉独立选，就不用为每个模型各配一个源。
+   */
+  const [modelOverride, setModelOverride] = useState('');
 
   const [prompt, setPrompt] = useState('');
   const [sizeId, setSizeId] = useState('auto');
@@ -78,6 +96,10 @@ export function ImagePage() {
     try {
       const m = await api.imageMeta();
       setMeta(m);
+      // 默认源：优先用后端记住的选择；没有就本机
+      setSourceId((prev) => (m.sources?.some((s) => s.id === prev)
+        ? prev
+        : (m.selectedSourceId ?? 'h3-image')));
       setErr('');
     } catch (e) {
       setErr(describeError(e));
@@ -87,6 +109,15 @@ export function ImagePage() {
   }, []);
 
   useEffect(() => { void load(); }, [load]);
+
+  /** 当前源的声明（找不到就按本机算，避免表单整块消失） */
+  const src: ImageSourceInfo | undefined = meta?.sources?.find((s) => s.id === sourceId);
+  const isExternal = Boolean(src?.external);
+  const caps = src?.capabilities;
+  /** 外接源的参考图上限（本机 16，Seedream/NB 14，OpenAI 兼容 4） */
+  const refsCap = caps?.refsMax ?? (meta?.effective?.maxRefImages ?? 16);
+  const supportsLora = caps?.lora !== false;
+  const supportsInpaint = caps?.inpaint !== false;
 
   /* -------------------------------------------------- 批量进度轮询 */
   useEffect(() => {
@@ -181,7 +212,22 @@ export function ImagePage() {
   /* -------------------------------------------------- 提交 */
   async function handleGenerate() {
     if (!prompt.trim()) { toast.error('请写提示词'); return; }
-    if (!meta?.status?.ready) { toast.error('模型未就绪，请先完成下载'); return; }
+    /**
+     * 就绪判定必须**按源**：
+     *   · 本机源 → 模型文件齐全（status.ready）
+     *   · 外接源 → API Key / 端点 / 模型已填（source.ok）
+     * 早期实现无条件查本机模型，于是外接源用户明明配好了 Key，
+     * 也会被"模型未就绪，请先完成下载"拦住。
+     */
+    if (isExternal) {
+      if (!src?.ok) {
+        toast.error(`图像源「${src?.label ?? sourceId}」未配置：${src?.reason ?? '缺少参数'}`);
+        return;
+      }
+    } else if (!meta?.status?.ready) {
+      toast.error('模型未就绪，请先完成下载');
+      return;
+    }
 
     const custom = sizeId === CUSTOM_SIZE;
     const w = Number(customW);
@@ -190,20 +236,28 @@ export function ImagePage() {
       if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) {
         toast.error('自定义尺寸要同时填宽和高'); return;
       }
-      if (w % 32 !== 0 || h % 32 !== 0) {
+      // 32 倍数与本机面积上限只约束本机链路：外接源各按自己的规则（来时后端翻译）
+      if (!isExternal && (w % 32 !== 0 || h % 32 !== 0)) {
         toast.error('宽高必须是 32 的倍数（例如 1792 / 2368）'); return;
       }
       const mp = (w * h) / 1e6;
       const cap = meta?.effective?.maxMP ?? 4.3;
-      if (mp > cap + 1e-6) {
+      if (!isExternal && mp > cap + 1e-6) {
         toast.error(`${w}×${h} ≈ ${mp.toFixed(2)}MP，超过面积上限 ${cap}MP`); return;
       }
+    }
+
+    if (refs.length > refsCap) {
+      toast.error(`「${src?.label ?? '本机'}」最多 ${refsCap} 张参考图（当前 ${refs.length} 张）`);
+      return;
     }
 
     setBusy(true);
     try {
       const r = await api.imageGenerate({
         prompt,
+        sourceId,
+        ...(isExternal && modelOverride.trim() ? { model: modelOverride.trim() } : {}),
         ...(custom ? { width: w, height: h } : { sizeId }),
         ...(seed.trim() ? { seed: Number(seed) } : {}),
         ...(count > 1 ? { count } : {}),
@@ -213,13 +267,17 @@ export function ImagePage() {
         ...(styleIdSel !== 'none' ? { styleId: styleIdSel } : {}),
         ...(compileOn ? {} : { compile: false }),
         ...(styleAnchors.length ? { styleAnchorMode: styleMode } : {}),
-        ...(loras.length ? { loras: loras.map((l) => ({ name: l.name, ...(l.strength != null ? { strength: l.strength } : {}) })) } : {}),
+        // LoRA 只在本机源生效；外接源即使传了后端也会明确告知不生效，不如不发
+        ...(supportsLora && loras.length
+          ? { loras: loras.map((l) => ({ name: l.name, ...(l.strength != null ? { strength: l.strength } : {}) })) }
+          : {}),
         ...(currentProjectId ? { projectId: currentProjectId } : {}),
       });
       // 用 /image/progress 拿整组初始状态（它回的形状与轮询一致，避免两套类型）
       const ids = r.jobIds?.length ? r.jobIds : [r.id];
       const init = await api.imageProgress(ids).catch(() => null);
       setBatch(init?.jobs ?? ids.map((id) => ({ id, status: 'queued' })));
+      if (r.promptWarnings?.length) r.promptWarnings.slice(0, 2).forEach((w2) => toast.error(w2));
       if (r.warnings?.length) r.warnings.slice(0, 3).forEach((w2) => toast.error(w2));
       toast.ok(
         r.count && r.count > 1
@@ -233,9 +291,9 @@ export function ImagePage() {
     }
   }
 
-  const ready = Boolean(meta?.status?.ready);
+  const ready = isExternal ? Boolean(src?.ok) : Boolean(meta?.status?.ready);
   const maxChars = meta?.effective?.promptMaxChars ?? 4096;
-  const maxRefs = meta?.effective?.maxRefImages ?? 16;
+  const maxRefs = refsCap;
   const maxBatch = meta?.effective?.maxBatch ?? 4;
   const overLimit = prompt.length > maxChars;
   const curSize = meta?.sizes?.find((s) => s.id === sizeId);
@@ -248,9 +306,11 @@ export function ImagePage() {
     <Page
       title="图像生成"
       subtitle={
-        meta?.effective?.stepsOverridden
-          ? `MiniMax H3-Image · ${meta.effective.steps} 步（配置覆盖，声明值 ${meta.effective.declaredSteps}）`
-          : 'MiniMax H3-Image · 6 步 PDD 蒸馏采样 · 文生图 / 参考图编辑 / 局部重绘'
+        isExternal
+          ? `${src?.label ?? sourceId} · ${src?.model ?? '未配置模型'}`
+          : (meta?.effective?.stepsOverridden
+            ? `MiniMax H3-Image · ${meta.effective.steps} 步（配置覆盖，声明值 ${meta.effective.declaredSteps}）`
+            : 'MiniMax H3-Image · 6 步 PDD 蒸馏采样 · 文生图 / 参考图编辑 / 局部重绘')
       }
       actions={
         tab === 'generate' ? (
@@ -273,7 +333,19 @@ export function ImagePage() {
         <Tabs<PageTab>
           items={[
             { value: 'generate', label: '文生图 / 参考图编辑' },
-            { value: 'inpaint', label: '局部重绘' },
+            /**
+             * 局部重绘**只有本机链路**：云端 API 不支持"mask 逐像素保真"。
+             * 选中外接源时把 tab 置灰并给出原因，而不是让用户切过去
+             * 提交后才吃 400。
+             */
+            ...(supportsInpaint
+              ? [{ value: 'inpaint' as PageTab, label: '局部重绘' }]
+              : [{
+                value: 'inpaint' as PageTab,
+                label: '局部重绘',
+                disabled: true,
+                disabledHint: '局部重绘依赖本机 H3-Image 的 mask 逐像素保真能力，外接 API 做不到。切回「本机 H3-Image」即可使用。',
+              }]),
           ]}
           value={tab}
           onChange={setTab}
@@ -303,26 +375,102 @@ export function ImagePage() {
       >
         {err ? <Alert tone="danger">{err}</Alert> : null}
 
-        {/* 模型状态 */}
-        <Panel title="模型状态">
+        {/* ---- AI 源：本机 H3-Image 或任意外接 API ---- */}
+        <Panel title="AI 源">
           <div className="jz-col" style={{ gap: 8 }}>
-            <div className="jz-row jz-wrap" style={{ gap: 8 }}>
-              <Badge tone={ready ? 'ok' : 'danger'}>{ready ? '模型就绪' : '模型缺失'}</Badge>
-              {meta?.status?.unet ? <Badge>{meta.status.unet.replace('.safetensors', '')}</Badge> : null}
-              <Badge>{meta?.effective?.steps} 步{meta?.effective?.stepsOverridden ? '（已覆盖）' : ''}</Badge>
-              <Badge>guidance {meta?.sampling?.guidance}</Badge>
-              <Badge>无 CFG · 无负面提示词</Badge>
-              <Badge>面积上限 {meta?.effective?.maxMP} MP</Badge>
+            <div className="jz-grid-3" style={{ gap: 'var(--jz-sp-3)' }}>
+              <Field label="用哪个源出图">
+                <Select<string>
+                  value={sourceId}
+                  onChange={setSourceId}
+                  options={(meta?.sources ?? [{ id: 'h3-image', label: '本机 H3-Image', ok: true, reason: '' }])
+                    .map((s) => ({
+                      value: s.id,
+                      label: `${s.label ?? s.id}${s.external ? (s.ok ? '' : '（未配置）') : ''}`,
+                    }))}
+                />
+              </Field>
+              {isExternal ? (
+                <Field label="模型" hint={src?.modelHint}>
+                  <Select<string>
+                    value={modelOverride || (src?.model ?? '')}
+                    onChange={setModelOverride}
+                    options={[
+                      ...((src?.model && src.model !== modelOverride) ? [{ value: src.model, label: `${src.model}（默认）` }] : []),
+                      ...(src?.models ?? []).map((m) => ({ value: m.id, label: m.label })),
+                      // 用户可能在设置里填了自定义模型名（中转站的端点 ID / 别名）
+                      ...((src?.model && !(src?.models ?? []).some((m) => m.id === src.model))
+                        ? [{ value: src.model, label: src.model }]
+                        : []),
+                    ]}
+                  />
+                </Field>
+              ) : (
+                <Field label="模型文件">
+                  <Input value={meta?.status?.unet ?? '（未探测到）'} readOnly mono />
+                </Field>
+              )}
+              {isExternal ? (
+                <Field label="端点">
+                  <Input value={src?.baseUrl ?? ''} readOnly mono />
+                </Field>
+              ) : null}
             </div>
+
+            {/* 源能力差异 —— 必须**显式**展示，否则用户会以为功能坏了 */}
+            <div className="jz-row jz-wrap" style={{ gap: 8 }}>
+              <Badge tone={ready ? 'ok' : 'danger'}>
+                {isExternal ? (ready ? '已配置' : '未配置') : (ready ? '模型就绪' : '模型缺失')}
+              </Badge>
+              {isExternal ? (
+                <>
+                  <Badge>参考图 ≤{refsCap}</Badge>
+                  <Badge tone={supportsLora ? 'ok' : 'warn'}>LoRA {supportsLora ? '可用' : '不支持'}</Badge>
+                  <Badge tone={supportsInpaint ? 'ok' : 'warn'}>局部重绘 {supportsInpaint ? '可用' : '不支持'}</Badge>
+                  {caps?.seed === false ? <Badge tone="warn">种子无效</Badge> : null}
+                  {src?.keyMasked ? <Badge>Key {src.keyMasked}</Badge> : null}
+                </>
+              ) : (
+                <>
+                  <Badge>{meta?.effective?.steps} 步{meta?.effective?.stepsOverridden ? '（已覆盖）' : ''}</Badge>
+                  <Badge>guidance {meta?.sampling?.guidance}</Badge>
+                  <Badge>无 CFG · 无负面提示词</Badge>
+                  <Badge>面积上限 {meta?.effective?.maxMP} MP</Badge>
+                  <Badge>LoRA 可用</Badge>
+                </>
+              )}
+            </div>
+
             {!ready ? (
-              <>
-                <Alert tone="warn">缺少文件：{meta?.status?.missing?.join('、')}</Alert>
-                <div className="jz-xs jz-muted jz-mono">模型根目录：{meta?.status?.root}</div>
-              </>
+              isExternal ? (
+                <Alert tone="warn">
+                  图像源「{src?.label ?? sourceId}」还没配好：{src?.reason ?? '未知原因'}。
+                  {' '}请到 <b>设置 → 图像 AI 源</b> 里填写 API Key / 端点 / 模型。
+                </Alert>
+              ) : (
+                <>
+                  <Alert tone="warn">缺少文件：{meta?.status?.missing?.join('、')}</Alert>
+                  <div className="jz-xs jz-muted jz-mono">模型根目录：{meta?.status?.root}</div>
+                </>
+              )
             ) : null}
+
             <div className="jz-xs jz-muted">
-              采样参数由 checkpoint 的 PDD 头网格决定（<b>不可调</b>）：6 步正好每步用一个预测头。
-              该模型<b>不支持负面提示词</b>（采样器没有 negative 分支），请用正向描述。
+              {isExternal ? (
+                <>
+                  外接源直接调厂商 API：<b>不支持 LoRA</b>、<b>不支持局部重绘</b>，
+                  参考图上限 {refsCap} 张，尺寸由本机像素/比例翻译成该 API 认的表达
+                  （档位 / 宽高比 / 像素串）。
+                  {caps?.negative === false
+                    ? ' 该源（Gemini）没有负面提示词通道，"避免 X"会被并进正面描述。'
+                    : ''}
+                </>
+              ) : (
+                <>
+                  采样参数由 checkpoint 的 PDD 头网格决定（<b>不可调</b>）：6 步正好每步用一个预测头。
+                  该模型<b>不支持负面提示词</b>（采样器没有 negative 分支），请用正向描述。
+                </>
+              )}
             </div>
           </div>
         </Panel>
@@ -607,7 +755,7 @@ export function ImagePage() {
                     value: s.id,
                     label: `${s.name}${s.w ? ` · ${s.w}×${s.h}` : ''}`,
                   })),
-                  { value: CUSTOM_SIZE, label: '自定义宽高（32 的倍数）' },
+                  { value: CUSTOM_SIZE, label: `自定义宽高${isExternal ? '' : '（32 的倍数）'}` },
                 ]}
               />
             </Field>
@@ -621,8 +769,14 @@ export function ImagePage() {
                 </Field>
               </>
             ) : null}
-            <Field label="种子（留空随机）">
-              <Input value={seed} onChange={(e) => setSeed(e.target.value)} mono placeholder="留空 = 每次不同" />
+            <Field label={caps?.seed === false ? '种子（该源不支持）' : '种子（留空随机）'}>
+              <Input
+                value={seed}
+                onChange={(e) => setSeed(e.target.value)}
+                mono
+                placeholder={caps?.seed === false ? '该源没有 seed 参数，传了会被忽略' : '留空 = 每次不同'}
+                disabled={caps?.seed === false}
+              />
             </Field>
             <Field label={`出几张（1-${maxBatch}）`}>
               <Select<string>
@@ -636,7 +790,12 @@ export function ImagePage() {
             </Field>
           </div>
           <div className="jz-xs jz-muted" style={{ marginTop: 6 }}>
-            {sizeId === CUSTOM_SIZE
+            {isExternal ? (
+              `外接源的尺寸会被翻译成它认的表达：${src?.label ?? sourceId} 用`
+              + `（${caps?.sizeModes?.join(' / ') ?? '档位/像素'}）。`
+              + '选本机像素档位时，后端按长边换算成 1K/2K/4K 或宽高比；'
+              + '超出该 API 允许范围会自动降级并在任务 warnings 里说明。'
+            ) : sizeId === CUSTOM_SIZE
               ? '宽高必须是 32 的倍数 —— 节点按 16 取 latent 再按 2×2 打块，非 32 倍数会被补边，实际尺寸与请求不符。'
               : curSize && curSize.w === 0
                 ? refs.length
@@ -646,14 +805,29 @@ export function ImagePage() {
           </div>
           {count > 1 ? (
             <div className="jz-xs jz-muted" style={{ marginTop: 4 }}>
-              H3-Image 的 DiT <b>不支持 batch &gt; 1</b>（模型内部硬性拒绝），
-              所以"出 {count} 张"是拆成 {count} 个独立任务、种子按 +1 递增 —— 不是一次采样出 {count} 张。
+              {isExternal
+                ? `外接源一次请求只出一张，所以"出 ${count} 张"是拆成 ${count} 个独立请求（种子按 +1 递增）。`
+                  + '注意：有的源没有 seed 参数，拆出来的几张不会可控地"相邻"。'
+                : <>
+                  H3-Image 的 DiT <b>不支持 batch &gt; 1</b>（模型内部硬性拒绝），
+                  所以"出 {count} 张"是拆成 {count} 个独立任务、种子按 +1 递增 —— 不是一次采样出 {count} 张。
+                </>}
             </div>
           ) : null}
         </Panel>
 
-        {/* LoRA */}
-        <ImageLoraPicker value={loras} onChange={setLoras} hasRefImages={refs.length > 0} maxSlots={meta?.effective?.maxLoras ?? 6} />
+        {/* LoRA —— 只有本机源支持；外接源时**不渲染**而不是渲染了不生效 */}
+        {supportsLora ? (
+          <ImageLoraPicker value={loras} onChange={setLoras} hasRefImages={refs.length > 0} maxSlots={meta?.effective?.maxLoras ?? 6} />
+        ) : (
+          <Panel title="LoRA" tight>
+            <Alert tone="warn">
+              当前源「{src?.label ?? sourceId}」是外接 API，<b>不支持 LoRA</b>。
+              画风请用「画风预设」+「画风参考图」两条通道（它们走提示词与参考图，任何源都生效）。
+              要用 H3-Image 的 LoRA 请切回「本机 H3-Image」。
+            </Alert>
+          </Panel>
+        )}
 
         {/**
          * ⚠️ 性能说明：数字来自真机对照实测，不是估算。
@@ -702,7 +876,10 @@ export function ImagePage() {
                     />
                   </div>
                   <div className="jz-xs jz-muted">
-                    单张 4.2MP 实测约 148 秒；进度来自 ComfyUI 队列，只到"生成中 / 取回产物"两级。
+                    {isExternal
+                      ? `外接源（${src?.label ?? sourceId}）是同步请求，进度只有"已发出 / 正在落盘"两级；'
+                        + '云端通常 5–30 秒，长任务请耐心等（超时上限见设置里的 timeoutSec）。`
+                      : '单张 4.2MP 实测约 148 秒；进度来自 ComfyUI 队列，只到"生成中 / 取回产物"两级。'}
                   </div>
                 </div>
               ) : null}

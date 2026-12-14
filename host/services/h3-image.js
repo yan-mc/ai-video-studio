@@ -502,7 +502,21 @@ export function validateImageRequest(body = {}, cfg = loadConfig()) {
     ? body.loras
       .map((x) => (typeof x === 'string' ? { name: x } : x))
       .filter((x) => x && typeof x.name === 'string' && x.name.trim())
-      .map((x) => ({ name: x.name.trim(), strength: Number(x.strength) }))
+      .map((x) => {
+        /**
+         * ⚠️ 不给强度时必须保留 `undefined`，不能 `Number(null) === 0`。
+         *
+         * 早期实现无条件 `Number(x.strength)`：`null` / `''` / 缺字段统统变 0，
+         * 然后求解器把 0 夹到分类下限（画风 0.3），并报一条 `0 → 0.3` 的
+         * 假"夹紧"告警（实测）。而局部重绘侧（h3-inpaint.js）早就保留
+         * undefined 走分类默认值（0.8）—— 同一条画风 LoRA 在两条链路上
+         * 强度不同，用户完全无从解释。两处必须同一语义。
+         */
+        const s = x.strength;
+        if (s === null || s === undefined || s === '') return { name: x.name.trim() };
+        const n = Number(s);
+        return Number.isFinite(n) ? { name: x.name.trim(), strength: n } : { name: x.name.trim() };
+      })
     : [];
 
   return { prompt, promptChars: chars, sizeId, width: hasW ? width : 0, height: hasH ? height : 0, seed, count, loras };

@@ -61,6 +61,8 @@ const SUBJECT_NOUNS = [
   ['骑士', 'knight'], ['战士', 'warrior'], ['魔法师', 'mage'], ['女巫', 'sorceress'],
   ['机器人', 'robot'], ['机械人', 'android'], ['猫', 'cat'], ['小猫', 'kitten'],
   ['狗', 'dog'], ['小狗', 'puppy'], ['狐狸', 'fox'], ['狼', 'wolf'], ['龙', 'dragon'],
+  // 载体类：中文里常直接当主体（"站在船上"），不收录就会漏成未翻译中文
+  ['船', 'a boat'], ['小船', 'a small boat'], ['游艇', 'a yacht'], ['木船', 'a wooden boat'],
   ['天使', 'angel'], ['恶魔', 'demon'], ['精灵', 'elf'], ['吸血鬼', 'vampire'],
   ['女士', 'woman'], ['男子', 'man'], ['女子', 'woman'],
   ['学生', 'student'], ['白领', 'office worker'], ['厨师', 'chef'], ['画家', 'painter'],
@@ -135,6 +137,11 @@ const PLACES = [
   ['网吧', 'an internet café'], ['便利店', 'a convenience store'],
   ['室内', 'indoors'], ['室外', 'outdoors'], ['窗外', 'outside the window'],
   ['窗边', 'by the window'], ['门口', 'a doorway'],
+  // 载体位置：中文常用"在船上/在马上/在车里"表达位置，归到场景而不是主体，
+  // 否则"站在船上"的"船"会被主体名词表吃掉、句子只剩 "They are standing."（实测）
+  ['船上', 'a boat'], ['甲板上', 'the deck of a boat'], ['马上', 'a horse'],
+  ['车里', 'a car'], ['飞机上', 'an aeroplane'], ['床上', 'a bed'],
+  ['沙发上', 'a sofa'], ['地上', 'the ground'], ['台阶上', 'a step'],
 ];
 
 /** 天气 / 时间（这类是"副词短语"，英文自带介词） */
@@ -187,6 +194,20 @@ const LIGHTING = [
   ['阳光', 'direct sunlight'],
   ['背光', 'backlight with a glowing edge'],
   ['平光', 'even, shadowless frontal light'],
+  // ---- 复合光位词 ----
+  //
+  // 中文的光位词经常是**多字复合**（"侧逆光"、"侧顶光"），词典里只有
+  // 单字部件（侧光/逆光）时，最长匹配会先吃掉"侧"，剩下"逆光"再匹配 ——
+  // 但中间夹一个量词/助词（"柔和的侧逆光"）就会拆成
+  // "The lighting is 柔, 侧 and strong backlight."（实测）。
+  // 这里把高频复合词整词收录，保证最长匹配一次吃下。
+  ['侧逆光', 'side backlight with a bright rim on the edge'],
+  ['柔和侧逆光', 'soft side backlight with a gentle rim on the edge'],
+  ['侧顶光', 'side-and-top key light'], ['顶侧光', 'side-and-top key light'],
+  ['侧顺光', 'side-front key light'], ['顺光', 'front key light'],
+  ['半逆光', 'half backlight'], ['全逆光', 'full backlight'],
+  ['柔和', 'soft'], ['微弱', 'faint'], ['强烈', 'strong'], ['均匀', 'even'],
+  ['暖色', 'warm-toned'], ['冷色', 'cool-toned'],
 ];
 
 /** 景别 */
@@ -275,6 +296,52 @@ const PURPOSES = [
   ['插画集', 'illustration'], ['宣传图', 'promotional image'],
 ];
 
+/**
+ * 纯英文短语（**不**属于用途段）。
+ * ⚠️ 必须独立成表、并在 buildLexicon 里按自己的段落登记 ——
+ *    上面那批英文短语混在 PURPOSES 里会被当成「用途」，产出
+ *    `A finished soft rim lighting.` 这种病句。
+ */
+const EN_PHRASES = [
+  ['wide angle', 'a wide-angle lens', 'camera', 'lens'],
+  ['wide-angle', 'a wide-angle lens', 'camera', 'lens'],
+  ['telephoto', 'a telephoto lens', 'camera', 'lens'],
+  ['macro lens', 'a macro lens', 'camera', 'lens'],
+  ['35mm lens', 'a 35mm lens', 'camera', 'lens'],
+  ['50mm lens', 'a 50mm lens', 'camera', 'lens'],
+  ['85mm lens', 'an 85mm lens', 'camera', 'lens'],
+  ['shallow depth of field', 'shallow depth of field', 'camera', 'lens'],
+  ['deep focus', 'deep focus', 'camera', 'lens'],
+  ['bokeh', 'a softly blurred background', 'camera', 'lens'],
+  ['close-up', 'close-up', 'camera', 'shot'],
+  ['medium shot', 'medium shot', 'camera', 'shot'],
+  ['wide shot', 'wide shot', 'camera', 'shot'],
+  ['full body', 'full-body framing', 'camera', 'shot'],
+  ['low angle', 'low angle', 'camera', 'angle'],
+  ['high angle', 'high angle', 'camera', 'angle'],
+  ['eye level', 'eye level', 'camera', 'angle'],
+  ['soft rim light', 'soft rim lighting', 'lighting', 'light'],
+  ['rim light', 'rim lighting', 'lighting', 'light'],
+  ['golden hour', 'golden-hour light', 'lighting', 'light'],
+  ['backlight', 'backlighting', 'lighting', 'light'],
+  ['high key lighting', 'high-key lighting', 'lighting', 'light'],
+  ['low key lighting', 'low-key lighting', 'lighting', 'light'],
+  ['cinematic lighting', 'cinematic lighting', 'lighting', 'light'],
+  ['studio lighting', 'studio lighting', 'lighting', 'light'],
+  ['flat colour', 'flat colour fills', 'texture', 'style'],
+  ['flat color', 'flat colour fills', 'texture', 'style'],
+  ['cel shaded', 'cel-shaded colour blocking with crisp shadow edges', 'texture', 'style'],
+  ['cel-shading', 'cel-shaded colour blocking with crisp shadow edges', 'texture', 'style'],
+  ['line art', 'clean line art', 'texture', 'style'],
+  ['pixel art', 'pixel art with hard aliased edges', 'texture', 'style'],
+  ['watercolour', 'watercolour washes with soft bleeding edges', 'texture', 'style'],
+  ['watercolor', 'watercolour washes with soft bleeding edges', 'texture', 'style'],
+  ['oil painting', 'oil painting with visible brushwork', 'texture', 'style'],
+  ['photoreal', 'photographic realism', 'texture', 'style'],
+  ['photorealistic', 'photographic realism', 'texture', 'style'],
+  ['film grain', 'fine film grain', 'texture', 'style'],
+];
+
 /** 丢弃词（无实义，不翻译也不保留） */
 const DROPS = [
   '请', '帮我', '帮忙', '生成', '画一张', '画个', '画一个', '我要', '想要', '希望',
@@ -354,8 +421,12 @@ const ADJ_EXTRA = [
   ['穿着西装', 'in a suit'], ['西装', 'a suit'], ['皱纹', 'deep wrinkles'],
   ['抓拍', 'candid'], ['抓拍感', 'a candid snapshot feel'],
   ['细节', 'fine detail'], ['全身', 'full body'], ['半身', 'half body'],
-  ['肖像', 'portrait'], ['海报', 'poster'], ['产品图', 'product shot'],
-  ['漫画格', 'comic panel'], ['角色', 'character'], ['舞者', 'dancer'],
+  ['肖像', 'portrait'], ['角色', 'character'], ['舞者', 'dancer'],
+  // ⚠️ 不要把 海报 / 产品图 / 漫画格 放回这里。
+  //    它们是**用途词**（PURPOSES），必须在 buildLexicon 里归到 purpose 段。
+  //    这两个词表同名时，ADJ_EXTRA 先入表且排序稳定 → matchAt 先命中
+  //    「subject/color」，于是用途段永远为空，而主体段只剩一句
+  //    「The main subject is a.」（实测）。
   ['厨师', 'chef'], ['女巫', 'sorceress'], ['老人', 'elderly person'],
   ['小孩', 'child'], ['柴犬', 'shiba inu'], ['龙', 'dragon'],
   ['猫', 'cat'], ['白猫', 'white cat'], ['小鱼', 'small fish'],
@@ -399,6 +470,7 @@ function buildLexicon() {
   for (const [zh, en] of STYLE_WORDS) push(zh, en, 'texture', 'style');
   for (const [zh, en] of LAYOUTS) push(zh, en, 'layout', 'layout');
   for (const [zh, en] of PURPOSES) push(zh, en, 'purpose', 'purpose');
+  for (const [zh, en, section, pos] of EN_PHRASES) push(zh, en, section, pos);
   for (const zh of DROPS) push(zh, '', 'drop', 'drop');
 
   // 介词：'在' 单独出现时是定位词，触发"场景"切分
@@ -503,8 +575,16 @@ function scanClause(clause) {
   }
   flush();
 
-  // 整句没有中文时按英文片段处理（中英混排的英文部分会落到这里）
-  if (atoms.length === 0) {
+  /**
+   * 整句没有**任何词典命中**时按英文片段处理（中英混排的英文部分会落到这里）。
+   *
+   * ⚠️ 判据不能写 `atoms.length === 0`：`flush()` 会把每一段未匹配文本推成
+   *    `pos:'unknown'` 的原子，所以纯英文子句的 atoms.length 恒 ≥ 1，
+   *    这个分支**一次都进不去**（实测 `"wide angle, soft rim light"` 全被塞进
+   *    主体段，相机/光线段永远为空）。正确判据是「全是 unknown 且不含中文」。
+   */
+  const allUnknown = atoms.length > 0 && atoms.every((a) => a.pos === 'unknown');
+  if (allUnknown) {
     const en = text.trim();
     if (en && !CJK_RE.test(en)) {
       const section = classifyEnglish(en);
@@ -585,10 +665,15 @@ function joinAtoms(atoms) {
 
   if (num && beingPhrase) {
     const plural = num.en !== 'a';
-    parts.push(`${num.en === 'a' ? articleFor(beingPhrase) : num.en} ${plural ? pluralize(beingPhrase) : beingPhrase}`);
+    // 复数只作用于短语的**最后一个词**（"young woman" → "young women"）。
+    // 整串丢给 pluralize 会得到 "young womans"（实测）。
+    const phrase = plural ? beingPhrase.replace(/\S+$/, (w) => pluralize(w)) : beingPhrase;
+    parts.push(`${num.en === 'a' ? articleFor(beingPhrase) : num.en} ${phrase}`);
   } else if (beingPhrase) {
     parts.push(`${articleFor(beingPhrase)} ${beingPhrase}`);
-  } else if (num) {
+  } else if (num && num.en !== 'a') {
+    // 只有数词、没有主体名词时输出数词即可；
+    // 输出 `The main subject is a.` 这种悬空冠词是纯病句（实测「一张海报」）。
     parts.push(num.en);
   }
 
@@ -647,21 +732,21 @@ function needsPreposition(en) {
 }
 
 /**
- * 合并重复介词：同一个短语里出现两次及以上 `on/in/at` 时，只保留第一个。
+ * 合并**相邻**重复介词：`on on a rooftop` → `on a rooftop`。
  *
- * 中文是多句并列（"城市夜景，霓虹灯，雨后湿滑路面"），逐段翻译后拼起来会出现
- * "on a city at night on after the rain on wet reflective ground" —— 读不通。
- * 这里只做介词去重，不动其它词。
+ * ⚠️ 不能像早期实现那样"每种介词全局只留第一次"：那会把
+ *    "standing on a city at night on a rooftop" 里的第二个 on 删掉，
+ *    得到 "on a city at night a rooftop"（实测），句子直接坏掉。
+ *    中文多句并列真正需要消掉的是**紧挨着**的重复介词与悬空介词。
  */
 function dedupePrepositions(phrase) {
-  const text = String(phrase ?? '');
-  const seen = new Set();
-  return text.replace(/\b(in|on|at|under|near|beside|behind)\b/gi, (m, prep) => {
-    const k = prep.toLowerCase();
-    if (seen.has(k)) return '';
-    seen.add(k);
-    return m;
-  }).replace(/\s{2,}/g, ' ').trim();
+  return String(phrase ?? '')
+    // 相邻重复：(on on) / (in at) 这类连写只留第一个
+    .replace(/\b(in|on|at|under|near|beside|behind)(?:\s+(?:in|on|at|under|near|beside|behind))+/gi, '$1')
+    // 句首重复介词："on in the rain" 这种也会在拼接时出现
+    .replace(/^\s*(?:in|on|at)\s+(?=(?:in|on|at)\b)/i, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
 }
 
 /** 首字母大写 */
@@ -720,9 +805,18 @@ export function expandToSections(input, opts = {}) {
   });
 
   /* ---- ② 画幅比例（数字优先） ---- */
+  /*
+   * ⚠️ 早期实现是 `/(\d{1,2})\s*[:：]\s*(\d{1,2})/`，它会把**时钟**
+   *    "10:30" 当成画幅，并因 10<30 判成 vertical，产出
+   *    `The frame is a vertical 10:30 frame.`（实测）。模型照着这个
+   *    比例出图，画布直接被带偏。现在只认常见画幅白名单。
+   */
+  const ASPECT_ALLOW = new Set(['1:1', '3:4', '4:3', '2:3', '3:2', '9:16', '16:9', '4:5', '5:4', '21:9']);
   let aspect = null;
-  const aspectMatch = withoutQuotes.match(/(\d{1,2})\s*[:：]\s*(\d{1,2})/);
-  if (aspectMatch) aspect = `${aspectMatch[1]}:${aspectMatch[2]}`;
+  for (const m of withoutQuotes.matchAll(/(\d{1,2})\s*[:：]\s*(\d{1,2})/g)) {
+    const cand = `${Number(m[1])}:${Number(m[2])}`;
+    if (ASPECT_ALLOW.has(cand)) { aspect = cand; break; }
+  }
 
   /* ---- ③ 分句并扫描 ---- */
   const clauses = withoutQuotes.split(CLAUSE_SPLIT_RE).map((c) => c.trim()).filter(Boolean);
@@ -889,10 +983,14 @@ export function expandToSections(input, opts = {}) {
   if (styles.length) sections.texture = `The rendering is ${joinList(styles)}.`;
 
   /* 文字 */
-  const letteringList = [
+  //
+  // 引号里已经摘出来的字 + opts.lettering 必须**去重**：
+  // 「举着牌子写"OPEN LATE"」同时命中两条来源，早期实现直接 concat，
+  // 产出 `reads "OPEN LATE", "OPEN LATE"`（实测），提示词自我重复。
+  const letteringList = [...new Set([
     ...letteringFromQuotes,
     ...(Array.isArray(opts.lettering) ? opts.lettering : (opts.lettering ? [opts.lettering] : [])),
-  ].map((s) => String(s).trim()).filter(Boolean);
+  ].map((s) => String(s).trim()).filter(Boolean))];
   if (letteringList.length) {
     sections.lettering = letteringList.length === 1
       ? `The only lettering in the image is the text "${letteringList[0]}", set clearly and spelled exactly as written.`

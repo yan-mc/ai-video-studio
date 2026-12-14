@@ -306,7 +306,16 @@ export async function probeMaskBbox(absPath) {
     }
   });
   if (!dims) return null;
-  if (strokePixels === 0) return null;
+  /**
+   * ⚠️ "量不出来"与"mask 全黑"必须**区分**。
+   *
+   * 早期实现两者都返回 `null`，于是提交一张全黑 mask 时调用方走进
+   * "格式不支持、已按面积估算"的分支 —— 提示说"建议改用 PNG mask"，
+   * 而那张 mask 本来就是合法 PNG，真正原因是**没有选区**。随后按
+   * 0.2×W×H 估出巨大 bbox、auto 档给出大分辨率、任务照样提交，
+   * 最后在 ComfyUI 里由 vendor 节点抛 INPAINT_EMPTY_MASK（白等一轮）。
+   */
+  if (strokePixels === 0) return { empty: true, w: dims.w, h: dims.h, strokePixels: 0 };
 
   return {
     w: maxX - minX + 1,

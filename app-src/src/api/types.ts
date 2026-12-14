@@ -58,6 +58,31 @@ export interface AppConfig {
   theme?: string;
   accent?: string;
   locale?: string;
+  /** 图像 AI 源的配置（`apiKey` 回显恒为 `***`） */
+  imageSources?: Record<string, ImageSourceConfig>;
+  /** 图像页默认选中的源 */
+  imageSourceId?: string;
+}
+
+/**
+ * 一个外接图像源的配置（可写字段 = registry 的 `configKeys`）。
+ *
+ * ⚠️ `apiKey` 读回来永远是 `***`；保存时把 `***` 原样回填 = "保持不变"，
+ *    空串 = 清空。这是"设置页能显示、但不会把真 Key 写在响应里"的唯一实现。
+ */
+export interface ImageSourceConfig {
+  apiKey?: string;
+  baseUrl?: string;
+  model?: string;
+  /** 单次请求超时（秒），30–900 */
+  timeoutSec?: number;
+  /** 强制尺寸覆盖：`2048x2048` / `2K` / `16:9`（按源支持的形态） */
+  sizeOverride?: string;
+  /** Seedream 水印（官方默认 true，本项目默认关） */
+  watermark?: boolean;
+  /** OpenAI 兼容网关是否接受参考图（默认 true，被 400 拒时会自动回退） */
+  sendRefs?: boolean;
+  note?: string;
 }
 
 /* ------------------------------- 元信息 ------------------------------- */
@@ -586,8 +611,46 @@ export interface ImageMetaPayload {
   sizes: ImageSizeOption[];
   status: ImageModelStatus;
   loraCategories: LoraCategory[];
+  /** 图像 AI 源清单（本机 + 外接）；能区分"未配置"与"可用" */
+  sources?: ImageSourceInfo[];
+  /** 默认选中的源（用户上次选的） */
+  selectedSourceId?: string;
   /** 提示词编译器元信息（画风表 / 段落 / 画风锚说明 / 反 3D 判定） */
   promptCompiler?: ImagePromptCompilerMeta;
+}
+
+/**
+ * 一个图像 AI 源的能力与状态。
+ *
+ * `status.ok` 只反映**配置完整性**（有没有 Key / 端点 / 模型），
+ * 不代表连通性 —— 真正的上游错误在提交任务后返回（带上游 error.code）。
+ */
+export interface ImageSourceInfo {
+  id: string;
+  label?: string;
+  ok: boolean;
+  reason: string;
+  external?: boolean;
+  default?: boolean;
+  needsKey?: boolean;
+  model?: string;
+  baseUrl?: string;
+  keyMasked?: string;
+  modelHint?: string;
+  docs?: string;
+  models?: Array<{ id: string; label: string }>;
+  capabilities?: {
+    lora: boolean;
+    inpaint: boolean;
+    negative: boolean;
+    seed: boolean;
+    refsMax: number;
+    sizeModes: string[];
+    countMode?: string;
+    pixels?: { min: number; max: number; ratioMin: number; ratioMax: number };
+    imageSizes?: string[];
+    aspectRatios?: string[];
+  };
 }
 
 export interface ImageLoraCatalogPayload {
@@ -619,6 +682,17 @@ export interface ImageLoraSolvePayload {
 
 export interface ImageGenerateInput {
   prompt: string;
+  /**
+   * AI 源：`h3-image`（本机，默认）/ `seedream` / `nano-banana` / `openai-image`。
+   * 外接源不支持 LoRA 与局部重绘，参考图上限 14/14/4。
+   */
+  sourceId?: string;
+  /**
+   * 按需指定模型名（外接源专用）。
+   * 同一中转站的 baseUrl 下挂多家模型时用它指名，例如 `gemini-3-pro-image`、
+   * `seedream-5-5-261028`；留空用该源配置里的默认模型。
+   */
+  model?: string;
   /** ≤16；**第 1 张 = 被编辑的原图**（决定输出画布与编辑目标） */
   refImages?: string[];
   sizeId?: string;
@@ -654,6 +728,11 @@ export interface ImageGenerateInput {
 export interface ImageGenerateResult {
   id: string;
   status: string;
+  /** 实际使用的 AI 源 */
+  sourceId?: string;
+  external?: boolean;
+  /** 本次实际使用的模型名（外接源按需覆盖时才有） */
+  model?: string;
   /** 多任务时是整组 id；单任务长度为 1 */
   jobIds?: string[];
   batchId?: string | null;
@@ -661,10 +740,22 @@ export interface ImageGenerateResult {
   mode?: 't2i' | 'edit';
   refCount?: number;
   refRels?: string[];
+  /** 画风锚单独回报：哪几张是"只借画法"的参考图 */
+  styleAnchorCount?: number;
+  styleAnchors?: Array<{ index: number; rel: string }>;
   loraCount?: number;
   loraStack?: string[];
   promptChars?: number;
   warnings?: string[];
+  /** 编译器实际做了什么 */
+  compiled?: {
+    used: boolean;
+    usedRaw: boolean;
+    styleId: string;
+    anti3dApplied: boolean | null;
+    chars: number | null;
+  };
+  promptWarnings?: string[];
 }
 
 /** 出图进度（`/image/progress`，轻量） */

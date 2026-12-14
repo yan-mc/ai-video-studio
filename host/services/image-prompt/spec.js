@@ -88,6 +88,17 @@ export function noTextSentence(aggressive = false) {
 /** 提到"图上有字"的线索词（用于 lint：说了文字却没给 lettering） */
 export const TEXT_MENTION_RE = /文字|标题|字样|大字|小字|logo|LOGO|Logo|水印|签名|标语|lettering|text on/i;
 
+/**
+ * 明确表达「**不要**文字」的中文句式（否定语境）。
+ *
+ * ⚠️ 存在的理由：`TEXT_MENTION_RE` 只认"提到文字"，不认"要求不要文字"。
+ *    早期实现在 "一张海报，画面里不要出现任何文字" 上命中 TEXT_MENTION_RE，
+ *    于是把刚生成的无文字声明**清空**（`sections.lettering = ''`），
+ *    同时主体段留下 "The main subject is a 不要出现任何文字." ——
+ *    海报 + 无任何压制 = 必出乱码招牌（实测）。
+ */
+export const NEGATED_TEXT_RE = /(?:不要|别|不能|不得|禁止|无须|无需|无|没有|去掉|去除|避免)[^，。；,.;]{0,6}?(?:文字|字样|标题|大字|小字|字|lettering|text|logo|水印)/i;
+
 /** 画风锚的两种借用模式 */
 export const ANCHOR_MODES = Object.freeze([
   {

@@ -85,7 +85,12 @@ export async function prepareInpaint(body = {}, cfg = loadConfig(), opts = {}) {
   const maskAbs = maskRes.ok[0].abs;
 
   // ---- 3) mask 与源图必须同尺寸（不符时 ComfyUI 静默拉伸 → 区域整体偏移）
-  const dims = await resolveInpaintSizes(sourceAbs, maskAbs).catch(() => null);
+  //
+  // ⚠️ `.catch(() => null)` 会让"读盘异常"静默跳过同尺寸校验且**不发 warning**：
+  //    `dims?.unverifiable` 分支因此被跳过，连"已跳过校验"的告警都没有。
+  //    兜到 `{ unverifiable: true }` 让后面的告警照常触发。
+  const dims = await resolveInpaintSizes(sourceAbs, maskAbs)
+    .catch(() => ({ src: null, mask: null, mismatch: false, unverifiable: true }));
   if (dims?.mismatch) {
     throw fail('MASK_SIZE_MISMATCH', maskMismatchMessage(dims.src, dims.mask), {
       sourceSize: dims.src, maskSize: dims.mask,
@@ -155,6 +160,13 @@ export async function prepareInpaint(body = {}, cfg = loadConfig(), opts = {}) {
 
   if (bboxW == null) {
     const measured = await probeMaskBbox(maskAbs).catch(() => null);
+    if (measured?.empty) {
+      // 全黑 mask：不是"格式不支持"，是**没有选区**。必须在提交前拦住，
+      // 否则要等 ComfyUI 跑一轮才由 vendor 节点抛 INPAINT_EMPTY_MASK。
+      throw fail('INPAINT_EMPTY_MASK',
+        'mask 里没有任何选区（整块都是黑的）。请先在图上涂抹要重绘的区域再提交。',
+        { maskSize: { w: measured.w, h: measured.h } });
+    }
     if (measured) {
       bboxW = measured.w;
       bboxH = measured.h;

@@ -159,6 +159,7 @@ const IMAGE_NAME_RULES = Object.freeze([
  * 而图像/视频两侧的 LoRA 键集完全同构，靠文件名也分不出来。
  * 所以只能靠**目录约定**：放进 `h3img/` 就是给图像用的。
  */
+/** 图像 LoRA 的准入判据（目录前缀）—— 求解器与目录都复用它 */
 export function isImageLora(loraName) {
   const folder = folderOf(loraName).replace(/\\/g, '/');
   return folder === IMAGE_LORA_ROOT || folder.startsWith(`${IMAGE_LORA_ROOT}/`);
@@ -237,14 +238,33 @@ export function solveImageLoraStack(requested, opts = {}) {
   const degraded = [];
   const warnings = [];
 
-  /** 纯文件名 → ComfyUI 原名字（保留分隔符与子目录） */
-  const canonicalByBase = new Map();
+  /**
+   * 纯文件名 → ComfyUI 原名字。
+   *
+   * ⚠️ 必须**先精确匹配原串**，再退化到 basename：图像与视频的 LoRA 键集
+   *    完全相同（见文件头），同名不同目录很常见（`h3img/30_style/anime.safetensors`
+   *    与 `zz_video_pack/anime.safetensors`）。早期实现只按 basename 建映射，
+   *    后写的覆盖先写的 → 用户选图像那条，实际提交的是**视频那条**（实测）。
+   *    文件名歧义时优先 `h3img/` 下的那条。
+   */
+  const exact = new Set();
+  const canonicalByBase = new Map();   // base -> string[]
   for (const f of (Array.isArray(opts.availableFiles) ? opts.availableFiles : [])) {
-    if (typeof f === 'string' && f) canonicalByBase.set(baseNameOf(f), f);
+    if (typeof f !== 'string' || !f) continue;
+    exact.add(f);
+    const b = baseNameOf(f);
+    if (!canonicalByBase.has(b)) canonicalByBase.set(b, []);
+    canonicalByBase.get(b).push(f);
   }
   const canonical = (raw) => {
-    const b = baseNameOf(raw);
-    return canonicalByBase.get(b) ?? String(raw);
+    const s = String(raw);
+    if (!exact.size) return s;                       // 没探测到：原样返回，不做猜测
+    if (exact.has(s)) return s;                      // ① 精确原串
+    const norm = s.replace(/\//g, '\\');
+    if (exact.has(norm)) return norm;
+    const list = canonicalByBase.get(baseNameOf(s)); // ② basename 歧义时优先图像目录
+    if (!list || !list.length) return s;
+    return list.find((f) => isImageLora(f)) ?? list[0];
   };
 
   const list = (Array.isArray(requested) ? requested : [])
@@ -264,19 +284,42 @@ export function solveImageLoraStack(requested, opts = {}) {
     const { category } = classifyImageLora(item.name);
 
     /**
-     * ⚠️ 文件必须真的在 ComfyUI 的 loras 列表里。
+     * 文件必须真的在 ComfyUI 的 loras 列表里。
      *
      * 不检查的后果是**提交阶段才炸**：ComfyUI 的 `value_not_in_list` 是严格
      * 字符串比较，会返回 `LoraLoaderModelOnly: 'x.safetensors' not in [...]`，
      * 用户只看到一个文件名，完全看不出"是我没装这个 LoRA"。
      * 这里在**组装期**就拒掉并说明原因。
      *
-     * 只在真的探测到了文件列表时才检查 —— ComfyUI 不可达时不能误杀。
+     * ⚠️ 三态必须分清：
+     *    `availableFiles == null`  没探测到（ComfyUI 不可达）→ 不校验，避免误杀
+     *    `availableFiles == []`    ComfyUI 可达但一个都没装 → **全部拒绝**
+     *    其它                       逐个校验
+     *    早期实现用 `canonicalByBase.size > 0` 做开关，空数组因此整段失效，
+     *    拼错的名字被 accepted、到 ComfyUI 才炸（实测）。
      */
-    if (canonicalByBase.size > 0 && !canonicalByBase.has(baseNameOf(item.name))) {
+    if (Array.isArray(opts.availableFiles) && !exact.has(item.name) && !canonicalByBase.has(baseNameOf(item.name))) {
       rejected.push({
         name: item.name,
-        reason: '不在 ComfyUI 的 loras 目录里（文件缺失或名字拼错），已跳过而不是提交一个不存在的文件',
+        reason: opts.availableFiles.length
+          ? '不在 ComfyUI 的 loras 目录里（文件缺失或名字拼错），已跳过而不是提交一个不存在的文件'
+          : 'ComfyUI 的 loras 目录是空的（一个 LoRA 都没装），已跳过',
+      });
+      continue;
+    }
+
+    /**
+     * 图像 LoRA 的准入判据是**目录前缀**（见 `isImageLora` 的注释：
+     * 两侧键集同构，靠文件名分不出来）。求解器如果不复用这条判据，
+     * 视频 LoRA（例如 `00_turbo/dmad_4step.safetensors`）会被当成
+     * 「未分类」图像 LoRA 提交上去（实测）—— 它会给 6 步 PDD 蒸馏
+     * 再叠一个加速学生，直接把出图搞崩。
+     */
+    if (Array.isArray(opts.availableFiles) && opts.availableFiles.length && !isImageLora(item.name)) {
+      rejected.push({
+        name: item.name,
+        reason: `不是图像 LoRA：只有 models/loras/${IMAGE_LORA_ROOT}/ 之下的文件才能用在图像链路`
+          + '（视频 LoRA 与图像 LoRA 的键集完全相同，光看文件名分不出来，所以按目录判定）',
       });
       continue;
     }
@@ -321,42 +364,79 @@ export function solveImageLoraStack(requested, opts = {}) {
      */
     const smin = category.strength?.min;
     const smax = category.strength?.max;
+    /** 记一条 degraded（同一条 LoRA 只保留最后一条，from 回溯到用户原值） */
+    const noteDegraded = (fromValue, toValue, note) => {
+      if (Math.abs(toValue - fromValue) <= 1e-6) return;
+      const entry = {
+        name: item.name,
+        from: Number(fromValue.toFixed(3)),
+        to: Number(toValue.toFixed(3)),
+        reason: note.replace('{min}', smin ?? '-∞').replace('{max}', smax ?? '+∞'),
+      };
+      const prev = degraded.findIndex((d) => d.name === item.name);
+      if (prev >= 0) {
+        entry.from = degraded[prev].from;
+        degraded.splice(prev, 1);
+      }
+      degraded.push(entry);
+    };
+    /** 分类范围夹紧（**静默**：from/to 由调用方决定要不要记） */
+    const clampCategory = (value) => {
+      let out = value;
+      if (Number.isFinite(smax)) out = Math.min(out, smax);
+      if (Number.isFinite(smin)) out = Math.max(out, smin);
+      return out;
+    };
+    /** 模型合法区间 [-2, 2] 夹紧（**静默**） */
+    const clampModel = (value) => {
+      let out = value;
+      if (Math.abs(out) > 2) out = Math.max(-2, Math.min(2, out));
+      return out;
+    };
+
+    /** 记录一次夹紧/衰减，from/to 用真实前后值 */
+    const settle = (before, after, note) => {
+      if (Math.abs(after - before) <= 1e-6) return;
+      noteDegraded(before, after, note);
+    };
+
     if (Number.isFinite(smin) || Number.isFinite(smax)) {
       const before = strength;
-      if (Number.isFinite(smax)) strength = Math.min(strength, smax);
-      if (Number.isFinite(smin)) strength = Math.max(strength, smin);
-      if (Math.abs(strength - before) > 1e-6) {
-        degraded.push({
-          name: item.name,
-          from: Number(before.toFixed(3)),
-          to: Number(strength.toFixed(3)),
-          reason: `「${category.label}」允许范围 ${smin ?? '-∞'}~${smax ?? '+∞'}，已夹紧`,
-        });
-      }
+      strength = clampCategory(strength);
+      settle(before, strength, `「${category.label}」允许范围 {min}~{max}，已夹紧`);
     }
-    // 兜底：无论分类有没有声明范围，都不允许超出 ComfyUI 的合法区间 [-2, 2]
-    if (Math.abs(strength) > 2) {
+    {
       const before = strength;
-      strength = Math.max(-2, Math.min(2, strength));
-      degraded.push({
+      strength = clampModel(strength);
+      settle(before, strength, '模型只接受 [-2, 2] 的强度，已夹紧');
+    }
+    /**
+     * 衰减**之后再夹一次**：衰减是纯乘法，会把强度压到分类声明下限之下。
+     * 实测两条画质 LoRA 都填声明下限 0.2 → 第二条 `appliedStrength: 0.12`，
+     * 低于 `{min:0.2}`；而 UI 的滑块下限就是 0.2，用户永远调不出 0.12
+     * 这个值，看到的是"我选了 0.2 却按 0.12 跑了"。
+     */
+    if (nth > 0 && !category.signed) {
+      const before = strength;
+      const decayed = before * category.stackDecay;
+      strength = clampCategory(decayed);
+      const lifted = Math.abs(strength - decayed) > 1e-6;
+      /**
+       * 记录必须反映**真实**的起止值：
+       *   0.2 × 0.6 = 0.12 → 抬回下限 0.2，最终生效值等于用户填的值，
+       *   所以"用户值 → 生效值"是等值的，但仍必须报告，否则用户完全
+       *   不知道自己的 0.2 被衰减过一次、只是恰好被下限挡住。
+       */
+      const entry = {
         name: item.name,
         from: Number(before.toFixed(3)),
         to: Number(strength.toFixed(3)),
-        reason: '模型只接受 [-2, 2] 的强度，已夹紧',
-      });
-    }
-    // 滑块类有符号，衰减要按绝对值算，0 附近不要压成 0
-    if (nth > 0 && !category.signed) {
-      const before = strength;
-      strength *= category.stackDecay;
-      if (Math.abs(strength - before) > 1e-6) {
-        degraded.push({
-          name: item.name,
-          from: Number(before.toFixed(3)),
-          to: Number(strength.toFixed(3)),
-          reason: `「${category.label}」第 ${nth + 1} 条，按 ${category.stackDecay} 衰减`,
-        });
-      }
+        reason: `「${category.label}」第 ${nth + 1} 条，按 ${category.stackDecay} 衰减`
+          + `（衰减后 ${Number(decayed.toFixed(3))}${lifted ? `，低于下限 ${smin ?? '-∞'} 已抬回` : ''}）`,
+      };
+      const prev = degraded.findIndex((d) => d.name === item.name);
+      if (prev >= 0) { entry.from = degraded[prev].from; degraded.splice(prev, 1); }
+      degraded.push(entry);
     }
 
     accepted.push({
@@ -372,18 +452,32 @@ export function solveImageLoraStack(requested, opts = {}) {
     else multiCount.set(category.id, nth + 1);
   }
 
-  const sumAbs = () => accepted.reduce((s, a) => s + Math.abs(a.appliedStrength), 0);
+  /**
+   * 总强度只看**语义 LoRA**，不含有符号滑块。
+   *
+   * 滑块（`img_slider`）的合法量程是 ±5，它的数值是"往哪个方向推多少"，
+   * 不是"叠加强度"。早期实现把 `Math.abs(appliedStrength)` 全加起来，
+   * 于是「画风 0.8 + 曝光滑块 2」= 2.80 > 硬上限，**画风被剔掉、滑块留下**
+   * （实测）—— 用户挂了画风却完全没生效，理由还是一句与滑块无关的"会过曝"。
+   * 视频侧的同名函数早已排除滑块（见 lora-catalog.js 的 `!a.signed`），
+   * 图像侧必须对齐同一语义。
+   */
+  const sumAbs = () => accepted
+    .filter((a) => !a.signed)
+    .reduce((s, a) => s + Math.abs(a.appliedStrength), 0);
   let total = sumAbs();
 
   if (total > STRENGTH_LIMITS.block) {
     while (total > STRENGTH_LIMITS.warn) {
-      const weakest = accepted.reduce((m, a) => (Math.abs(a.appliedStrength) < Math.abs(m.appliedStrength) ? a : m), accepted[0]);
-      if (!weakest || accepted.length <= 1) break;
+      // 剔除候选里也不能有滑块：它是"开关型"语义，删掉会让效果凭空消失
+      const pool = accepted.filter((a) => !a.signed);
+      if (pool.length <= 1) break;
+      const weakest = pool.reduce((m, a) => (Math.abs(a.appliedStrength) < Math.abs(m.appliedStrength) ? a : m), pool[0]);
       accepted.splice(accepted.indexOf(weakest), 1);
       if (singleOwner.get(weakest.categoryId)?.name === weakest.name) singleOwner.delete(weakest.categoryId);
       rejected.push({
         name: weakest.name,
-        reason: `总强度 ${total.toFixed(2)} 超过硬上限 ${STRENGTH_LIMITS.block}，已剔除最弱的一条。`
+        reason: `语义 LoRA 总强度 ${total.toFixed(2)} 超过硬上限 ${STRENGTH_LIMITS.block}，已剔除最弱的一条。`
           + '图像会过曝、细节糊成一片，请减少同时挂载的数量。',
       });
       total = sumAbs();
@@ -392,6 +486,26 @@ export function solveImageLoraStack(requested, opts = {}) {
     warnings.push(
       `总强度 ${total.toFixed(2)} 超过建议上限 ${STRENGTH_LIMITS.warn} —— `
       + '链式叠加是加法，超过这个值画面会过曝、边缘出现光晕。建议减少数量或降低强度。',
+    );
+  }
+  /**
+   * 硬上限的两个"漏网"情形必须单独补告警：
+   *   ① 只剩一条语义 LoRA 却仍超硬上限（循环里的 `pool.length <= 1` 直接 break）
+   *   ② 单条强度被夹到 ±2 后总强度停在 2.0（> block 1.8）
+   * 早期实现这两种情况 warnings 是**空数组**，前端徽章显示总强度 2.00
+   * 却没有任何提示（实测）。
+   */
+  if (total > STRENGTH_LIMITS.block) {
+    warnings.push(
+      `总强度 ${total.toFixed(2)} 超过硬上限 ${STRENGTH_LIMITS.block}（已没有可剔除的语义 LoRA）—— `
+      + '画面极易过曝、细节糊成一片。请手动降低单条强度。',
+    );
+  }
+  if (accepted.some((a) => a.signed)) {
+    warnings.push(
+      '挂了有符号滑块 LoRA：它的数值是"往哪个方向推多少"（±5），'
+      + '**不计入**总强度看门狗，也不会被自动剔除。'
+      + '如果你觉得画面明显偏亮/偏暗，先调这条滑块。',
     );
   }
 

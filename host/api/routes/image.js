@@ -20,6 +20,10 @@ import {
 } from '../../services/breakdown.js';
 import { resolveImageEditRefs, appendStyleAnchors } from '../../services/ref-images.js';
 import { compileImagePrompt, imagePromptMeta } from '../../services/image-prompt/index.js';
+import {
+  IMAGE_SOURCES, EXTERNAL_SOURCE_IDS, LOCAL_IMAGE_SOURCE, DEFAULT_IMAGE_SOURCE,
+  imageSourceOf, isExternalImageSource, assertSourceReady, sourceStatus,
+} from '../../services/image-sources/index.js';
 import { STRENGTH_LIMITS } from '../../services/lora-catalog.js';
 import { runAndArchive } from '../archive.js';
 import { loadImageWorkflow } from '../backend.js';
@@ -57,6 +61,28 @@ export async function handleImage(req, res, R) {
       sizes: H3_IMAGE_SIZES,
       status: checkImageModels(cfg),
       loraCategories: IMAGE_LORA_CATEGORIES,
+      /**
+       * ---- 图像 AI 源清单（本机 + 外接）----
+       *
+       * `sources[].status` 只反映**配置完整性**（有没有填 Key / 端点 / 模型），
+       * 不做网络探测：这接口在页面挂载时必调，加网络往返会让图像页开得很慢。
+       * 真正的连通性错误在执行任务时返回（带上游 error.code）。
+       *
+       * `selected` 是当前默认源（用户上次选的），前端下拉的初始值就是它。
+       */
+      sources: await Promise.all(IMAGE_SOURCES.map(async (s) => {
+        const st = sourceStatus(s.id, cfg);
+        return {
+          ...st,
+          default: s.id === DEFAULT_IMAGE_SOURCE,
+          models: s.models,
+          modelHint: s.modelHint,
+          needsKey: s.needsKey,
+          docs: s.docs,
+          capabilities: s.capabilities,
+        };
+      })),
+      selectedSourceId: imageSourceOf(cfg?.imageSourceId) ? String(cfg.imageSourceId) : DEFAULT_IMAGE_SOURCE,
       /** 提示词编译器元信息：画风表 / 段落顺序 / 画风锚说明 / 反 3D 判定 */
       promptCompiler: imagePromptMeta(),
       /**
@@ -111,8 +137,53 @@ export async function handleImage(req, res, R) {
    */
   if (req.method === 'POST' && route === '/image/generate') {
     const body = await readJsonBody(req);
-    const wf = loadImageWorkflow(cfg);
-    if (!wf) return json(500, { error: 'WORKFLOW_MISSING' });
+
+    /**
+     * ⚠️ 工作流模板只在本机链路上需要。
+     *
+     * 早期实现无条件先 `loadImageWorkflow` 并在缺失时 500 —— 外接源
+     * （Seedream / Nano Banana）根本不走 ComfyUI，模板丢了也不该拦住出图。
+     */
+    const sourceId = String(body.sourceId ?? body.imageSourceId ?? cfg?.imageSourceId ?? 'h3-image');
+    const external = isExternalImageSource(sourceId);
+    const wf = external ? null : loadImageWorkflow(cfg);
+    if (!external && !wf) return json(500, { error: 'WORKFLOW_MISSING' });
+
+    if (!imageSourceOf(sourceId)) {
+      return json(400, {
+        error: 'UNKNOWN_IMAGE_SOURCE',
+        detail: `${JSON.stringify(sourceId)} 不是已知的图像源`,
+        valid: [LOCAL_IMAGE_SOURCE, ...EXTERNAL_SOURCE_IDS],
+      });
+    }
+
+    /**
+     * 参考图先解析 —— 后面**两件**事都依赖它的张数：
+     *   ① 画风锚的 `<Picture N>` 编号（= 参考图张数 + 1）
+     *   ② 外接源的参考图上限校验（各家 14 / 14 / 4）
+     *
+     * ⚠️ 这里刻意**不依赖 req0**（`validateImageRequest` 的产物）：
+     *    只读 `body.refImages`，与校验顺序解耦。
+     *    早期实现把"画风锚编号"猜成 `body.refImages.length` 并且编译发生在
+     *    解析之前，导致 badge 与真实槽位可能差 1；现在两边用同一个 `refResolved`。
+     */
+    const refResolved = resolveImageEditRefs(body.refImages ?? [], cfg);
+    const refWarnings = [];
+
+    if (external) {
+      try {
+        assertSourceReady(sourceId, cfg, {
+          refCount: refResolved.ok.length,
+          model: String(body.model ?? '').trim(),
+        });
+      } catch (e) {
+        return json(400, {
+          error: String(e?.code || 'IMAGE_SOURCE_NOT_CONFIGURED'),
+          detail: String(e?.message || e).replace(/^[A-Z_]+:\s*/, ''),
+          ...(e?.detail ?? {}),
+        });
+      }
+    }
 
     /**
      * 提示词编译 —— **默认开启**。
@@ -134,20 +205,44 @@ export async function handleImage(req, res, R) {
       try {
         compiled = compileImagePrompt({
           text: body.text ?? '',
-          rawPrompt: body.rawPrompt ?? (body.text ? '' : (body.prompt ?? '')),
+          /**
+           * ⚠️ 同时给 text 与 prompt 时**不能丢掉 prompt**。
+           *
+           * 早期实现是 `rawPrompt: body.text ? '' : (body.prompt ?? '')`：
+           * 只要给了中文短需求，用户手写的那句英文（"wide angle, soft light"）
+           * 就被静默丢弃（实测）。现在两段一起进编译器：
+           * 短需求负责展开，长描述负责原样保留。
+           */
+          rawPrompt: body.rawPrompt ?? (body.text
+            ? (String(body.prompt ?? '').trim() ? body.prompt : '')
+            : (body.prompt ?? '')),
           styleId: body.styleId ?? 'none',
+          /**
+           * 画风锚编号 —— **必须在这里按参考图实际张数算**。
+           *
+           * `appendStyleAnchors` 会把画风图追加在参考图末尾，所以
+           * 第 1 张画风锚的 `<Picture N>` 编号 = 参考图张数 + 1。
+           * 早期实现读的是 `body.styleAnchor`，而前端从不发这个字段
+           * （只发 `styleAnchorImages` / `styleAnchorMode`），于是
+           * `style-anchor.js` 整个模块在真实链路里是**死代码** ——
+           * 图确实进了 `image_2`，但提示词里没有一句"只借画法、不要复制主体"，
+           * 正是该模块头注释描述的翻车场景（实测）。
+           */
           styleAnchor: body.styleAnchor
             ? { ...body.styleAnchor, index: Number(body.styleAnchor.index) }
-            : null,
+            : (Array.isArray(body.styleAnchorImages) && body.styleAnchorImages.length
+              ? {
+                index: refResolved.ok.length + 1,
+                mode: body.styleAnchorMode,
+                strength: body.styleAnchorStrength,
+              }
+              : null),
           aspect: body.aspect,
           lettering: body.lettering,
           negativeHints: body.negativeHints,
           noText: body.noText,
         });
         if (compiled.prompt) body.prompt = compiled.prompt;
-        if (body.styleAnchor && compiled.usedAnchor) {
-          body.styleAnchorMode = body.styleAnchor.mode;
-        }
       } catch (e) {
         // 编译失败不该阻断出图：回退到原始 prompt，但把原因告诉用户
         compiled = { warnings: [`提示词编译失败，已按原文提交：${String(e?.message || e)}`] };
@@ -166,8 +261,6 @@ export async function handleImage(req, res, R) {
       });
     }
 
-    const refResolved = resolveImageEditRefs(req0.refImages ?? body.refImages ?? [], cfg);
-    const refWarnings = [];
     if (refResolved.bad.length || refResolved.dropped) {
       // "传了 3 张实际只用上 2 张"必须在请求期说清楚，否则只会被当成模型不听话
       if (refResolved.bad.length) {
@@ -206,6 +299,25 @@ export async function handleImage(req, res, R) {
       );
     }
 
+    /**
+     * 外接源的参考图上限按**含画风锚的总张数**校验 —— 画风图真的会被送进 API，
+     * 不把它算进去就会在提交后才吃 400（知识截止时 Seedream 上限 14 / NB 14 / 兼容 4）。
+     */
+    if (external) {
+      try {
+        assertSourceReady(sourceId, cfg, {
+          refCount: refsWithAnchors.length,
+          model: String(body.model ?? '').trim(),
+        });
+      } catch (e) {
+        return json(400, {
+          error: String(e?.code || 'IMAGE_SOURCE_NOT_CONFIGURED'),
+          detail: String(e?.message || e).replace(/^[A-Z_]+:\s*/, ''),
+          ...(e?.detail ?? {}),
+        });
+      }
+    }
+
     const solvedLoras = solveImageLoras(req0.loras, {
       availableFiles: (await probeLoraFiles(cfg)).probed,
       hasRefImages: refsWithAnchors.length > 0,
@@ -223,12 +335,18 @@ export async function handleImage(req, res, R) {
       firstStyleAnchorIndex: anchored.firstAnchorIndex,
     };
 
-    const { jobs, batchId } = await submitImageJobs({
+    const submitted = await submitImageJobs({
       body, cfg, ctx, req0, refResolved: refResolvedFinal, solvedLoras, warnings, wf,
     });
+    const { jobs, batchId } = submitted;
 
     return json(200, {
       ...jobs[0],
+      /** 本次用的源（前端据此显示"本机 / Seedream / Nano Banana …"） */
+      sourceId,
+      external,
+      /** 本机源恒为 undefined；外接源回实际使用的模型名 */
+      ...(submitted.model ? { model: submitted.model } : {}),
       // 单任务时 jobIds 长度为 1 —— 保持形状一致，前端不必判分支
       jobIds: jobs.map((j) => j.id),
       batchId,
@@ -253,7 +371,8 @@ export async function handleImage(req, res, R) {
         },
         promptWarnings: compiled.warnings ?? [],
       } : {}),
-      warnings,
+      /** 提交层的警告（例如"外接源不支持 LoRA"）必须在**响应**里可见 */
+      warnings: submitted.warnings ?? warnings,
     });
   }
 

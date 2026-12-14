@@ -99,11 +99,40 @@ const { token, origin } = await (await fetch(`http://127.0.0.1:${port}/jiuzhang/
 | `styleAnchorImages` | string[] | generate | **画风参考图**（≤2 张）。只借画法不借内容，**永远追加在参考图末尾、不占 `image_1`** |
 | `styleAnchorMode` | `style-only\|style+palette` | generate | 画风锚借用范围：只借画法 / 连配色一起借 |
 | `compile` | boolean | generate | 是否编译提示词（默认 `true`）；`false` = 按原文提交，排障用 |
+| `sourceId` | `h3-image\|seedream\|nano-banana\|openai-image` | generate | **AI 源**（v4.2）。默认 `h3-image`（本机）。外接源不支持 LoRA 与局部重绘 |
+| `aspect` | string | generate | 画幅比例（`3:4` / `16:9`…），只在编译器展开时注入布局段 |
+| `rawPrompt` | string | generate | 完整英文描述（≥40 词不重写）；可与 `text` 同时给 |
+| `lettering` | string[] | generate | 画面上要出现的字（逐字进引号）；给了会剔掉画风预设里的"NO on-screen text" |
+| `negativeHints` | string[] | generate | 要避免的东西（图像侧合法，并进正面提示词） |
+| `noText` | boolean | generate | 显式声明无文字（默认 `true`，除非 `lettering` 非空） |
+| `styleAnchorStrength` | `light\|medium\|strong` | generate | 画风锚措辞力度（默认 `medium`） |
+| `cropPadding` / `cropMin` / `cropMax` | number | **inpaint** | bbox 外扩 / 下限 / 采样上限（大选区调高 `cropMax`） |
+| `fullCanvasTrim` | boolean | **inpaint** | full 模式显式放行"源图非 32 倍数"（默认拒绝） |
 
-返回：`{ ok, jobId, jobIds, batchId, count, mode:'edit'|'t2i', refCount, loraStack, seed, warnings, compiled, promptWarnings, note }`。
+返回：`{ ok, jobId, jobIds, batchId, sourceId, external, count, mode:'edit'|'t2i', refCount, styleAnchorCount, loraStack, seed, warnings, compiled, promptWarnings, note }`。
 `compiled` 告诉你编译器做了什么：`{ usedRaw, styleId, anti3dApplied, chars }`，
 `anti3dApplied` 三态（`true` 已具备 / `false` 2D 但缺 / `null` 该画风不需要）。
 Agent 出图产物留在 `data/outputs/`（**不进素材库**），REST `/image/generate` 才走归档。
+
+#### AI 源（v4.2）
+
+`action=meta` 的 `sources[]` 给出每个源的 `ok`（**只反映配置完整性**，不做网络探测）、
+`models`、`capabilities`。选外接源前先确认 `ok:true`，否则会回
+`IMAGE_SOURCE_NOT_CONFIGURED`（503）。
+
+| 源 | 参考图上限 | LoRA | 局部重绘 | 负面提示词 | seed |
+|---|---|---|---|---|---|
+| `h3-image` | 16 | ✅ | ✅ | ❌ | ✅ |
+| `seedream` | 14 | ❌ | ❌ | ✅ | ❌ |
+| `nano-banana` | 14 | ❌ | ❌ | ❌ | ❌ |
+| `openai-image` | 4 | ❌ | ❌ | ✅ | ❌ |
+
+- 用外接源 + `loras` → 仍会提交，但**回一条 warning 说明这些 LoRA 不会生效**。
+- 用外接源调 `action=inpaint` → `INPAINT_LOCAL_ONLY`（400）。
+- 外接源的尺寸由本机像素/比例**自动翻译**（档位 / 宽高比 / 像素串）；
+  超出该 API 允许范围会自动降级并在 `warnings` 里说明。
+- 配置：`studio_config {action:'set', patch:{ imageSources:{ seedream:{ apiKey, baseUrl, model } } }}`
+  或「设置 → 图像 AI 源」。`apiKey` 回显恒为 `***`，传 `***` = 保持不变。
 
 #### 什么时候用哪个入参
 
@@ -254,10 +283,10 @@ studio_edit { op:'render',
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/image/meta` | 模型状态 + 尺寸表 + **真实生效参数** + 各项上限 + LoRA 分类 + inpaint 元信息 |
+| GET | `/image/meta` | 模型状态 + 尺寸表 + **真实生效参数** + 各项上限 + LoRA 分类 + inpaint 元信息 + **`sources`/`selectedSourceId`（AI 源清单）** |
 | GET | `/image/lora/catalog` | **图像** LoRA 目录（只列 `models/loras/h3img/`） |
 | POST | `/image/lora/solve` | 图像 LoRA 约束求解 `{items[], maxSlots, hasRefImages}` |
-| POST | `/image/generate` | 出图（见 §3.2 入参表） |
+| POST | `/image/generate` | 出图（见 §3.2 入参表）。`sourceId` 选源；未知源 → 400 `UNKNOWN_IMAGE_SOURCE`，缺配置 → 503 |
 | GET | `/image/inpaint/meta` | `denoiseLocked:true` + 4 档强度 + 5 档分辨率 + `cropAvailable` |
 | POST | `/image/inpaint` | 局部重绘 `{prompt, source, mask, mode, strength, seed, loras[], crop, bboxW, bboxH, strokePixels}` |
 | GET | `/image/progress?ids=` | 按 id 逐个取（轻量：status + progress + 产物 rel） |
@@ -421,13 +450,16 @@ studio_edit { op:'render',
 
 ### 3.2 图像（`/image/generate`）
 
-除 `prompt` 外全部可选：`refImages ≤16`（第 1 张 = 被编辑的原图）· `sizeId` / `width`+`height` ·
-`seed` · `count 1..4` · `loras ≤6` · `projectId`。
+除 `prompt` 外全部可选：`sourceId`（v4.2，默认 `h3-image`）· `refImages ≤16`（第 1 张 = 被编辑的原图）·
+`sizeId` / `width`+`height` · `seed` · `count 1..4` · `loras ≤6` · `projectId`
+· 编译器字段 `text` / `rawPrompt` / `styleId` / `aspect` / `styleAnchorImages` /
+`styleAnchorMode` / `styleAnchorStrength` / `lettering` / `negativeHints` / `noText` / `compile`。
 
 尺寸表 id：`auto` `sq-2048` `p-4x3` `l-4x3` `p-2x3-film` `v-16x9` `h-16x9` `ecom-sq` `ecom-45`
-`comic-page` `h3-4k-sq` `h3-4k-169`。
+`comic-page` `h3-4k-sq` `h3-4k-169`。**外接源**会把这套像素翻译成该 API 认的表达
+（档位 / 宽高比 / 像素串），超限自动降级并在 `warnings` 里说明。
 
-**三条硬约束**：
+**三条硬约束（仅本机源）**：
 - 采样 6 步写死在 checkpoint 的 PDD 头网格里（`effective.samplingLocked = true`），
   `cfg.imageSteps` 只影响普通出图，改了也只在 `/image/meta` 显示 `stepsOverridden: true`；
 - 无负面提示词（`BasicGuider` 没有 negative 分支，写"不要 XX"反而把 XX 拉进画面）；
@@ -445,7 +477,7 @@ studio_edit { op:'render',
 | 参数 | 说明 |
 |---|---|
 | `source` / `sourceImage` | 源图（相对路径或 dataURL） |
-| `mask` / `maskImage` | 白=重绘区。**尺寸必须与源图完全一致**，否则 400 `MASK_SIZE_MISMATCH` |
+| `mask` / `maskImage` | 白=重绘区。**尺寸必须与源图完全一致**，否则 400 `MASK_SIZE_MISMATCH`；全黑 mask 会 400 `INPAINT_EMPTY_MASK`（提交前拦，不用等 ComfyUI） |
 | `mode` | `crop`（默认）· `full` |
 | `strength` | `full`/`strong`/`medium`/`light` → SplitSigmas 切点 0/1/2/3（6/5/4/3 步） |
 | `crop.resolutionId` | `auto`（推荐）/ `512` / `768` / `1024` / `1280` |

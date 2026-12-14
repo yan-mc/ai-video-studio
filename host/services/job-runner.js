@@ -235,11 +235,23 @@ export async function runJob(job, runner) {
       const raced = isCancelled(job.id) && Array.isArray(result?.outputs) && result.outputs.length > 0;
       if (isCancelled(job.id) && !raced) throwIfCancelled(job);
       const finalRemoteId = result?.remoteId ?? job.remoteId ?? null;
+      /** 进度字段在 writeProgress 里，补进来避免"完成瞬间进度跳回 null" */
+      const latestParams = (await jobStore().get(job.id).catch(() => null))?.params ?? {};
       job = {
         ...job,
         status: 'completed',
         error: null,
         outputs: result?.outputs ?? job.outputs ?? [],
+        /**
+         * `params.applied` 必须落盘 —— 它是**实际生效值**（羽化半径 / grow /
+         * 采样画布 / LoRA 生效方式）。只放在函数返回值里的话，任务跑完就丢了，
+         * 事后"这次为什么接缝硬"无据可查（inpaint-run.js 的注释正是这么承诺的）。
+         */
+        params: {
+          ...(job.params ?? {}),
+          ...latestParams,
+          ...(result?.meta ? { applied: result.meta } : {}),
+        },
         warnings: [
           ...(job.warnings ?? []),
           ...(result?.warnings ?? []),
@@ -251,11 +263,19 @@ export async function runJob(job, runner) {
       };
     } catch (err) {
       const isCancel = err instanceof CancelledError || isCancelled(job.id);
-      // 取消/失败也要保留已提交的 remoteId，否则用户无法据此排查远端残留
+      /**
+       * 取消/失败也要保留已提交的 remoteId，否则用户无法据此排查远端残留。
+       *
+       * ⚠️ 这里必须**合并 latest.params**：进度写入（`writeProgress`）是
+       * 局部读-改-写，落在 `params.progress` 里；而本函数的 `job` 是
+       * 任务开始时的快照，它没有 progress 字段。收尾时用快照整体覆盖
+       * `params`，前端轮询就会看到进度从 85% 跳回 null（实测）。
+       */
       const latest = await jobStore().get(job.id).catch(() => null);
       job = {
         ...job,
         remoteId: latest?.remoteId ?? job.remoteId ?? null,
+        params: { ...(job.params ?? {}), ...(latest?.params ?? {}) },
         status: isCancel ? 'cancelled' : 'failed',
         error: isCancel ? CANCELLED_MSG : String(err?.message || err),
         finishedAt: Date.now(),

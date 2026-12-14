@@ -44,11 +44,17 @@ export { runH3Inpaint, inpaintMeta, probeInpaintNodes, resetInpaintProbeCache } 
 
 /* ============================================================ 入参校验 */
 
-/** 32 对齐（向上取整到不小于 256 的倍数） */
-function align32(v, def) {
+/** 32 对齐（不小于 256）。默认四舍五入；`mode` 可指定 ceil/floor。
+ *
+ * ⚠️ `minCrop` 必须**向上**取整、`maxCrop` 必须**向下**取整 —— 注释里承诺的
+ *    "下限只放大不缩小"用四舍五入是反的：minCrop=300 会变成 288（下限被缩小 12px）。
+ */
+function align32(v, def, mode = 'round') {
   const n = Number(v);
   const base = Number.isFinite(n) && n > 0 ? n : def;
-  return Math.max(256, Math.round(base / 32) * 32);
+  const k = base / 32;
+  const r = mode === 'ceil' ? Math.ceil(k) : (mode === 'floor' ? Math.floor(k) : Math.round(k));
+  return Math.max(256, r * 32);
 }
 
 /**
@@ -104,6 +110,19 @@ export function validateInpaintRequest(body = {}, cfg = loadConfig(), opts = {})
    * 声明晚了就是 TDZ 崩溃（而且只在开分级时崩，更难发现）。
    */
   const warnings = [];
+
+  /**
+   * 强度档非法时的回落必须可见（与 gradedLevel 的 snapped 策略对齐）。
+   *
+   * `inpaintStrength()` 在没给值时回落 medium 是**历史契约**，不能改；
+   * 但"给了一个不认的值"和"没给"是两件事，前者必须提示。
+   */
+  if (strength.snapped) {
+    warnings.push(
+      `改动强度「${strength.asked}」不是有效档位（full / strong / medium / light），`
+      + '已按「中」执行。',
+    );
+  }
 
   /**
    * ---- 分级重绘（mask 灰度 = 逐区域去噪强度）
@@ -214,6 +233,9 @@ export function validateInpaintRequest(body = {}, cfg = loadConfig(), opts = {})
   const padding = Number.isFinite(padNum)
     ? Math.max(0, Math.min(MAX_CROP_PADDING, Math.round(padNum)))
     : INPAINT_CROP_DEFAULTS.padding;
+  if (Number.isFinite(padNum) && Math.round(padNum) !== padding) {
+    warnings.push(`crop.padding=${padNum} 超出允许范围 0–${MAX_CROP_PADDING}，已夹到 ${padding}。`);
+  }
 
   /**
    * 分辨率档位判定：只传 `baseResolution` 不传 `resolutionId` 时**必须当成手动档**。
@@ -224,7 +246,13 @@ export function validateInpaintRequest(body = {}, cfg = loadConfig(), opts = {})
   const resolutionId = rawId ?? (hasExplicitRes ? 'manual' : 'auto');
   const isAuto = resolutionId === 'auto';
 
-  if (isAuto && hasExplicitRes) {
+  /**
+   * ⚠️ `mode: 'full'` 时 crop.* 是**完全不被消费**的字段（resolveCropResolution
+   *    在 mode!=='crop' 时直接 return）。但很多客户端会把整个表单序列化上来，
+   *    于是这些"与本次无关"的取值会触发 INPAINT_BAD_CROP / IMAGE_TOO_LARGE，
+   *    把一次合法的 full 请求拦下来（实测）。校验必须按模式收敛。
+   */
+  if (mode === 'crop' && isAuto && hasExplicitRes) {
     fail('INPAINT_BAD_CROP',
       `crop.resolutionId='auto' 与 crop.baseResolution=${c.baseResolution} 不能同时给：`
       + 'auto 表示"由选区尺寸决定"，给了具体值就是手动档（省略 resolutionId 即可）。');
@@ -232,16 +260,34 @@ export function validateInpaintRequest(body = {}, cfg = loadConfig(), opts = {})
 
   const crop = {
     resolutionId,
-    baseResolution: isAuto ? null : align32(c.baseResolution, INPAINT_CROP_DEFAULTS.baseResolution),
+    baseResolution: (isAuto || mode !== 'crop')
+      ? null
+      : align32(c.baseResolution, INPAINT_CROP_DEFAULTS.baseResolution),
     padding,
-    minCrop: align32(c.minCrop, INPAINT_CROP_DEFAULTS.minCrop),
-    maxCrop: align32(c.maxCrop, INPAINT_CROP_DEFAULTS.maxCrop),
+    // minCrop 向上、maxCrop 向下：语义是"下限只放大、上限只缩小"，四舍五入会反着来
+    minCrop: align32(c.minCrop, INPAINT_CROP_DEFAULTS.minCrop, 'ceil'),
+    maxCrop: align32(c.maxCrop, INPAINT_CROP_DEFAULTS.maxCrop, 'floor'),
   };
-  if (crop.minCrop > crop.maxCrop) {
-    fail('INPAINT_BAD_CROP', `minCrop(${crop.minCrop}) 不能大于 maxCrop(${crop.maxCrop})`);
+  if (mode === 'crop' && crop.minCrop > crop.maxCrop) {
+    /**
+     * 取整方向不同（min 向上、max 向下）可能让"原本相等"的两个值**越界**：
+     * minCrop=maxCrop=300 → 320 与 288。这不是用户写错，不该 400 ——
+     * 只有**原始入参**本身 min>max 才是真错。
+     */
+    const rawMin = Number(c.minCrop);
+    const rawMax = Number(c.maxCrop);
+    const userInverted = Number.isFinite(rawMin) && Number.isFinite(rawMax) && rawMin > rawMax;
+    if (userInverted) {
+      fail('INPAINT_BAD_CROP',
+        `minCrop(${crop.minCrop}) 不能大于 maxCrop(${crop.maxCrop})（原始入参 ${rawMin} > ${rawMax}）`);
+    }
+    crop.minCrop = crop.maxCrop;
+    warnings.push(
+      `minCrop 与 maxCrop 取整后越界（min 向上、max 向下取整），已把下限对齐到 ${crop.maxCrop}。`,
+    );
   }
   // 档位 id 是数字（512/768/1024/1280）时当作手动分辨率
-  if (!isAuto && c.baseResolution == null) {
+  if (mode === 'crop' && !isAuto && c.baseResolution == null) {
     const byId = Number(resolutionId);
     crop.baseResolution = Number.isFinite(byId) && byId > 0
       ? align32(byId, INPAINT_CROP_DEFAULTS.baseResolution)

@@ -33,7 +33,7 @@ description: 九章工作室插件的架构与代码地图。当需要理解插�
 |---|---|---|
 | **A 单镜生成** | `POST /generate` · `studio_generate` | shot-context → ref-images → 提示词编译 → accel-plan → `nanfeng.buildShotWorkflow` → comfy-client |
 | **B 续写批次** | `POST /nanfeng/continuation/batches/run` | `continuation.runBatch` → 串行 job → latent 落盘 → 段 n+1 |
-| **C 图像** | `POST /image/generate` · `POST /image/inpaint` | h3-image / h3-inpaint → comfy-client → 归档 |
+| **C 图像** | `POST /image/generate` · `POST /image/inpaint` | h3-image / h3-inpaint → comfy-client → 归档；**外接源**走 `image-sources/run.js`（同步 HTTP，不过 ComfyUI） |
 
 三条链**共用** `comfy-client` / `job-runner` / `job-store` / `ref-images` / `asset-service`，
 但各自持有独立的 shot 副本，不存在跨链改写。
@@ -210,6 +210,16 @@ bridge/
 | `inpaint-task.js` | 任务编排（校验→解析→尺寸核对→建 job），**REST 与工具唯一共用** |
 | `image-dims.js` | 只读图片头取尺寸 + 从 mask 量真实 bbox（纯 zlib 解 PNG） |
 
+### 6.2b 图像 AI 源（v4.2，5 个文件）
+
+| 文件 | 职责 |
+|---|---|
+| `image-sources/registry.js` | ★ 源声明**单一真源**：四个源的 id / 协议 / 默认 endpoint+model / `capabilities`（LoRA·局部重绘·负面·seed·refsMax·sizeModes）/ `configKeys` |
+| `image-sources/config.js` | 配置归一（含默认值）+ 前置校验（Key/URL/模型/参考图上限）+ **尺寸翻译**（`normalizeSize` / `simplifyRatio`） |
+| `image-sources/adapters/{ark,gemini,openai}.js` | 每家 API 一个文件，只懂协议；统一契约 `run(job) → {outputs, warnings, meta}` |
+| `image-sources/adapters/common.js` | `postJson` / `writeOutput` / `upstreamError` / `sniffMime` / `download` |
+| `image-sources/run.js` | 执行编排（校验→尺寸→参考图→调适配器→补 rel）；`index.js` 是业务层唯一入口 |
+
 ### 6.3 其它
 
 | 文件 | 职责 |
@@ -264,6 +274,11 @@ bridge/
 | 侧栏入口 | `client.js` |
 | 提示词模板 | `skills/templates/templates.json` |
 | 图像页 UI / LoRA 面板 / 重绘面板 | `pages/ImagePage.tsx` + `components/{ImageLoraPicker,InpaintPanel,MaskEditor}.tsx` |
+| **图像 AI 源**（加源/改能力/改默认模型） | `services/image-sources/registry.js`（**先改这里**） |
+| 外接源配置白名单 | `services/image-sources/registry.js` 的 `configKeys` + `host/config.js` 的 `imageSourcesWritableKeys()`（两处必须同步，`assertSourceKeysInSync()` 启动期断言） |
+| 外接源尺寸翻译 | `services/image-sources/config.js` 的 `normalizeSize` / `simplifyRatio` |
+| 某家 API 的请求/响应细节 | `services/image-sources/adapters/<name>.js` |
+| 外接源表单（设置页） | `pages/SettingsPage.tsx` 的 `IMAGE_SOURCE_FORMS` |
 
 ---
 

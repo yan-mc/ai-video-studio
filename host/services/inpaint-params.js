@@ -25,8 +25,23 @@ export const INPAINT_STRENGTHS = Object.freeze([
 
 /** 按 id 取强度档；找不到回落 medium */
 export function inpaintStrength(id) {
-  const key = String(id ?? '');
-  return INPAINT_STRENGTHS.find((s) => s.id === key) ?? INPAINT_STRENGTHS[2];
+  const key = String(id ?? '').trim().toLowerCase();
+  const hit = INPAINT_STRENGTHS.find((s) => s.id === key);
+  if (hit) return hit;
+  /**
+   * 未知档位回落 `medium`（历史行为，不能改成 full —— 那会让所有不传
+   * strength 的旧调用变成"完全重绘"）。但**必须告诉调用方"这是回落"**：
+   * 早期实现静默回落，用户填 `"Strong"`（大小写）或 `1` 时 REST 仍回 200、
+   * `job.params.inpaintStrength='medium'`、零 warning（实测）——
+   * 用户以为选了强档，实际跑的是中档（5 步 vs 4 步）。
+   * `snapped` 由 validateInpaintRequest 转成 warning，与 gradedLevel 对齐。
+   */
+  const asked = String(id ?? '').trim();
+  return {
+    ...INPAINT_STRENGTHS[2],
+    snapped: asked !== '',
+    asked,
+  };
 }
 
 /* ============================================================ 分级重绘 */
@@ -397,7 +412,13 @@ export function sampleCanvasFor(block, sampleEdge) {
   const h = Math.max(1, Number(block?.h) || 1);
   const edge = Number.isFinite(sampleEdge) && sampleEdge > 0 ? sampleEdge : 1024;
   const aspect = w / h;
-  const align = (v) => Math.max(CANVAS_ALIGN, Math.ceil(v / CANVAS_ALIGN) * CANVAS_ALIGN);
+  /**
+   * ⚠️ 先 `round` 再 `ceil` 对齐 —— 与 vendor 节点的
+   *    `th = int(round(edge / aspect))` + 32 对齐**逐行一致**。
+   *    只 `ceil(edge/aspect)` 时，edge/aspect = 448.4 会得 480 而 vendor 得 448，
+   *    差的 32px 会一并污染 blockDownscaled 判定与 blockDownscaleRatio 的口径。
+   */
+  const align = (v) => Math.max(CANVAS_ALIGN, Math.ceil(Math.round(v) / CANVAS_ALIGN) * CANVAS_ALIGN);
   if (aspect >= 1) return { w: align(edge), h: align(edge / aspect) };
   return { w: align(edge * aspect), h: align(edge) };
 }

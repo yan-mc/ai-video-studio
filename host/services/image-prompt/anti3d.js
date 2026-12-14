@@ -61,13 +61,26 @@ function stripNegated3d(text) {
 const BASE_CLAUSE = 'Flat 2D illustration only: no 3D render, no CGI, no PBR materials, '
   + 'no ray-traced global illumination, no plastic shading.';
 
-/** 按画风类别追加的细化约束（都是 2D 侧常见翻车点） */
+/**
+ * 按画风**类别**追加的细化约束（都是 2D 侧常见翻车点）。
+ *
+ * ⚠️ 光斑 / 高光这一条**不能按 category 匹配**：
+ *    新海诚与吉卜力的 category 都是「2D手绘柔光」，而新海诚的辨识点
+ *    **就是**镜头光斑与湿面高光。按 `/手绘|柔光/` 无条件追加
+ *    `no specular gloss, no lens flare bloom` 会与它自己的 en
+ *    （`intense lens flare and bloom` / `glistening specular highlights`）
+ *    直接对立，产出「既要光斑又不要光斑」的提示词（实测）。
+ *    所以这一条改成**显式 id 白名单**。
+ */
 const EXTRA_BY_CATEGORY = [
   { re: /平涂|扁平|卡通/, clause: 'Use flat colour fills with hard-edged shadow blocks instead of smooth volumetric shading, and no soft ambient occlusion.' },
   { re: /线条|线稿/, clause: 'Keep the linework even and deliberate; do not let the lines dissolve into rendered gradients.' },
-  { re: /手绘|柔光/, clause: 'Keep the surface painterly and matte; no specular gloss, no lens flare bloom from a 3D renderer.' },
   { re: /半写实|厚涂/, clause: 'Keep brushwork visible and the shading directional; do not replace it with physically based material response.' },
 ];
+
+/** 「哑光、无光斑」只适用于这些**本身不要高光**的 2D 画风 */
+const MATTE_STYLE_IDS = new Set(['ghibli', 'ova90s', 'ligne-claire', 'helltaker-look', 'helltaker-style']);
+const MATTE_CLAUSE = 'Keep the surface painterly and matte; no specular gloss, no lens flare bloom from a 3D renderer.';
 
 /** 风格化画法的通用补充（阴影语言） */
 const SHADING_CLAUSE = 'Shade with a fixed number of discrete tone steps rather than continuous physically based falloff.';
@@ -121,6 +134,7 @@ export function anti3dClause(styleId) {
   for (const g of EXTRA_BY_CATEGORY) {
     if (g.re.test(cat)) parts.push(g.clause);
   }
+  if (MATTE_STYLE_IDS.has(String(style.id))) parts.push(MATTE_CLAUSE);
   parts.push(SHADING_CLAUSE);
   return parts.join(' ');
 }

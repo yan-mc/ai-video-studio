@@ -80,6 +80,20 @@ const DEFAULTS = Object.freeze({
   // 单张出图面积上限（MP）。2048² = 4.19 MP 是 12GB 卡实测能跑的最大档，
   // 4K 档（16.8 MP）需要 48GB 以上。调大之前先确认显存，否则必 OOM。
   imageMaxMP: 4.3,
+  /**
+   * 图像「AI 源」 —— 本机 H3-Image 之外的云端/外接 API。
+   *
+   * 结构：`{ [sourceId]: { apiKey, baseUrl, model, timeoutSec, sizeOverride,
+   *          watermark, sendRefs, note } }`
+   * 允许的键由 `services/image-sources/registry.js` 的 `configKeys` 声明，
+   * `sanitizeConfigPatch` 按它逐键过滤（不允许的键直接丢弃，不落盘）。
+   *
+   * 为什么默认空对象而不是预填：预填一个假 Key 会让 `/image/meta` 报"已配置"，
+   * 用户提交后才吃 401。空 = 明确的"未配置"。
+   */
+  imageSources: {},
+  /** 图像页默认选中的源（'h3-image' = 本机） */
+  imageSourceId: 'h3-image',
   // 模型文件名覆盖（key 见 generator.js 的 MODEL_DEFAULTS）。
   // 空 = 自动从 ComfyUI 的实际列表里挑（见 resolveModelNames），
   // 所以**不需要**为了换个量化版本去改代码。
@@ -117,6 +131,8 @@ export const WRITABLE_CONFIG_KEYS = Object.freeze([
   'theme', 'accent', 'locale',
   // 图像生成（H3-Image）
   'imageModelRoot', 'imageSizeId', 'imageSteps', 'imageMaxMP', 'modelNames',
+  // 图像 AI 源（外接 API）—— 具体二级键由 registry.js 的 configKeys 约束
+  'imageSources', 'imageSourceId',
 ]);
 
 let cache = null;
@@ -250,21 +266,36 @@ export function saveConfig(patch) {
 }
 
 /**
- * 需要对外掩码的敏感配置键 —— 目前**为空**。
+ * 需要对外掩码的敏感配置键 —— 顶层键，目前为空。
  *
  * 原本这里只有 `seedanceApiKey`，而 Seedance 后端已整体删除（其配置键见
- * `DEPRECATED_CONFIG_KEYS`）。常量与下面的掩码循环刻意保留：`/config` 的
- * 对外契约里"读回来的密钥一律是 `***`"这一条不能因为暂时没有密钥类配置就
- * 失传，以后再加任何密钥键只需往这里加一项，所有调用点自动生效。
+ * `DEPRECATED_CONFIG_KEYS`）。常量与下面的掩码循环刻意保留：
+ * 以后再加任何**顶层**密钥键只需往这里加一项，所有调用点自动生效。
+ *
+ * 图像 AI 源的 Key 是**二级键**（`imageSources.seedream.apiKey`），
+ * 由 `maskConfig` 里的嵌套掩码处理见下。
  */
 const SENSITIVE_CONFIG_KEYS = Object.freeze([]);
 
-/** 对外输出时掩码敏感字段（当前无敏感键，等价于浅拷贝） */
+/** 嵌套掩码：`imageSources.<id>.apiKey` 一律回成 `***` */
+function maskImageSources(sources) {
+  if (!sources || typeof sources !== 'object') return {};
+  const out = {};
+  for (const [id, conf] of Object.entries(sources)) {
+    if (!conf || typeof conf !== 'object') { out[id] = conf; continue; }
+    out[id] = { ...conf };
+    if (out[id].apiKey) out[id].apiKey = '***';
+  }
+  return out;
+}
+
+/** 对外输出时掩码敏感字段 */
 export function maskConfig(cfg = loadConfig()) {
   const out = { ...cfg };
   for (const key of SENSITIVE_CONFIG_KEYS) {
     if (out[key]) out[key] = '***';
   }
+  if (out.imageSources) out.imageSources = maskImageSources(out.imageSources);
   return out;
 }
 
@@ -342,9 +373,125 @@ export function sanitizeConfigPatch(patch) {
         if (typeof mv === 'string' && mv.trim() && !/[\r\n]/.test(mv)) clean[mk] = mv.trim();
       }
       if (Object.keys(clean).length) out[key] = clean;
+    } else if (key === 'imageSources') {
+      out.imageSources = sanitizeImageSources(value);
     }
   }
   return out;
+}
+
+/**
+ * 清洗 `imageSources`（嵌套白名单）。
+ *
+ * 三条硬规则：
+ *   1) **只保留注册表里声明过的源 id** —— 写一个拼错的源名不该落盘，
+ *      否则用户会以为"我配了却没用"（读取侧只认 registry 的 id）。
+ *   2) **只保留该源 configKeys 里的键** —— 否则等于给了一个"改任意配置"的口子。
+ *   3) `apiKey === '***'`（掩码回填）时**保留原值**，绝不把掩码写盘。
+ *      这是"设置页读回来是 `***`、保存时不覆盖真 Key"的唯一实现。
+ *
+ * @param {object} value 补丁里的 imageSources
+ * @param {object} [current] 当前已落盘的 imageSources（用于掩码回填）
+ */
+export function sanitizeImageSources(value, current = null) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
+  const allowed = (() => {
+    try {
+      // 延迟 import 会打破"纯配置模块"的定位；registry 是纯数据，可静态依赖。
+      return imageSourcesWritableKeys();
+    } catch { return {}; }
+  })();
+  const base = current ?? readJsonSafe(CONFIG_FILE, {}).imageSources ?? {};
+  const out = {};
+
+  for (const [id, conf] of Object.entries(value)) {
+    const keys = allowed[id];
+    if (!keys || !conf || typeof conf !== 'object' || Array.isArray(conf)) continue;
+    const prev = (base && typeof base === 'object' && base[id] && typeof base[id] === 'object') ? base[id] : {};
+    const clean = {};
+
+    for (const k of keys) {
+      if (!(k in conf)) {
+        // 未提交的键沿用旧值（前端可以只改一个字段）
+        if (prev[k] !== undefined) clean[k] = prev[k];
+        continue;
+      }
+      const v = conf[k];
+      if (k === 'apiKey') {
+        const s = String(v ?? '').trim();
+        if (s === '***') { if (prev.apiKey) clean.apiKey = prev.apiKey; continue; }
+        if (!s) { continue; }               // 空串 = 明确清空（不写）
+        if (/[\r\n]/.test(s)) continue;
+        clean.apiKey = s;
+        continue;
+      }
+      if (k === 'watermark' || k === 'sendRefs') {
+        if (typeof v === 'boolean') clean[k] = v;
+        else if (v === 'true' || v === 'false') clean[k] = v === 'true';
+        continue;
+      }
+      if (k === 'timeoutSec') {
+        const n = Number(v);
+        if (Number.isFinite(n) && n >= 30 && n <= 900) clean[k] = Math.round(n);
+        continue;
+      }
+      if (typeof v === 'string') {
+        const s = v.trim();
+        if (s === '***' || s.includes('保持不变')) { if (prev[k] !== undefined) clean[k] = prev[k]; continue; }
+        if (/[\r\n]/.test(s)) continue;
+        if (s) clean[k] = s;
+        continue;
+      }
+    }
+    if (Object.keys(clean).length) out[id] = clean;
+  }
+  return out;
+}
+
+/** registry 的二级白名单（懒加载：避免 config.js ↔ image-sources 的循环 import） */
+let sourceKeysCache = null;
+function imageSourcesWritableKeys() {
+  if (!sourceKeysCache) {
+    // 同步 require 语义不可用（ESM），所以用**静态字面量**与 registry 保持一致，
+    // 并由 `assertSourceKeysInSync()` 在启动时断言两者没有漂移。
+    sourceKeysCache = {
+      seedream: ['apiKey', 'baseUrl', 'model', 'timeoutSec', 'sizeOverride', 'watermark', 'note'],
+      'nano-banana': ['apiKey', 'baseUrl', 'model', 'timeoutSec', 'sizeOverride', 'watermark', 'note'],
+      'openai-image': ['apiKey', 'baseUrl', 'model', 'timeoutSec', 'sizeOverride', 'watermark', 'note', 'sendRefs'],
+    };
+  }
+  return sourceKeysCache;
+}
+
+/**
+ * 启动期自检：`imageSourcesWritableKeys()` 必须与 registry 的 `configKeys` 完全一致。
+ *
+ * 为什么不用 import 直接读：`config.js` 是**最底层**模块，被所有服务依赖；
+ * 让它 import `services/image-sources/registry.js` 会把"配置层"和"业务层"
+ * 绑死（registry 以后加字段就要改配置层）。这里用显式断言把漂移挡在启动期，
+ * 而不是让它变成"某个 Key 保存不了、而且没人知道为什么"。
+ *
+ * @returns {string[]} 不一致说明（空 = 一致）
+ */
+export async function assertSourceKeysInSync() {
+  const bad = [];
+  try {
+    const reg = await import('./services/image-sources/registry.js');
+    const want = reg.writableSourceKeys();
+    const have = imageSourcesWritableKeys();
+    for (const [id, keys] of Object.entries(want)) {
+      const got = have[id] ?? [];
+      const a = [...keys].sort().join(',');
+      const b = [...got].sort().join(',');
+      if (a !== b) bad.push(`${id}: registry=[${a}] config=[${b}]`);
+    }
+    for (const id of Object.keys(have)) {
+      if (!want[id]) bad.push(`${id}: 配置层有、registry 没有`);
+    }
+  } catch (e) {
+    bad.push(String(e?.message || e));
+  }
+  return bad;
 }
 
 function pick(obj, keys) {
