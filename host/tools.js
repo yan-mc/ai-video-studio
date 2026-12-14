@@ -50,7 +50,11 @@ import {
 } from './services/h3-image.js';
 import { IMAGE_LORA_ROOT, IMAGE_LORA_CATEGORIES, catalogImageLoras } from './services/h3-image-lora.js';
 import { runH3Inpaint, inpaintMeta } from './services/h3-inpaint.js';
-import { resolveImageEditRefs } from './services/ref-images.js';
+import { resolveImageEditRefs, appendStyleAnchors } from './services/ref-images.js';
+import {
+  IMAGE_SOURCES, EXTERNAL_SOURCE_IDS, LOCAL_IMAGE_SOURCE,
+  imageSourceOf, isExternalImageSource, assertSourceReady, sourceStatus,
+} from './services/image-sources/index.js';
 import { getRuntime } from './runtime.js';
 import { safeId, resolveUserPath } from './security.js';
 
@@ -65,7 +69,24 @@ function requireProjectId(v) {
  * 工具定义工厂。
  * DSH 的 ToolDefinition 要求 output = { schema, render }。
  */
-const OUTPUT_SCHEMA = { type: 'object', additionalProperties: true };
+/**
+ * `output.schema` 决定 `execute()` 返回值的校验口径。
+ *
+ * 0.3.0-rc.2 的 `@deepseek-ai/dsh-tools` 在 `pipeline.ts:672-674`
+ * 用 `output.schema` 校验 **`execute()` 返回的整个对象**，随后把同一个值交给
+ * `output.render(args, value)`。所以 `execute()` 必须直接返回工具的载荷本身，
+ * 不能再包一层 `{ value, content }` —— 那一层是 0.2.x 的旧约定，DSH 不会拆，
+ * 模型侧就会看到 `{"value": ..., "content": ...}` 这样的双层结构。
+ *
+ * 载荷既有对象也有数组（`studio_jobs` / `studio_project` / `studio_toolbox`
+ * 返回数组），因此用 `oneOf` 同时接受两种根类型，并让每个分支都放开额外属性。
+ */
+const OUTPUT_SCHEMA_UNION = {
+  oneOf: [
+    { type: 'object', additionalProperties: true },
+    { type: 'array' },
+  ],
+};
 
 function renderOutput(_args, value) {
   return [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value, null, 2) }];
@@ -76,10 +97,10 @@ function tool(name, description, parameters, execute) {
     name,
     description,
     parameters,
-    output: { schema: OUTPUT_SCHEMA, render: renderOutput },
+    output: { schema: OUTPUT_SCHEMA_UNION, render: renderOutput },
     async execute(args, execCtx) {
-      const value = await execute(args, execCtx);
-      return { value, content: renderOutput(args, value) };
+      // 直接返回载荷：DSH 会自己调用 render() 生成模型可见的 content。
+      return await execute(args, execCtx);
     },
   };
 }
@@ -827,15 +848,29 @@ export function registerTools(ctx) {
   disposers.push(reg(tool(
     'studio_image',
     'H3-Image 图像生成：文生图 / 参考图编辑 / 批量 / LoRA。'
-    + '6 步固定采样（checkpoint 的 PDD 头网格决定，不可调），guidance 1.0，无负面提示词。'
+    + '可通过 sourceId 选择「AI 源」：h3-image（本机，支持 LoRA 与局部重绘）/ '
+    + 'seedream（火山方舟）/ nano-banana（Google Gemini）/ openai-image（任意 OpenAI 兼容网关）。'
+    + '本机源是 6 步固定采样（checkpoint 的 PDD 头网格决定，不可调），guidance 1.0，无负面提示词；'
+    + '外接源不支持 LoRA 与局部重绘，参考图上限 14/14/4。'
     + 'action=meta 查模型状态、尺寸表、真实生效参数与各项上限；'
-    + 'action=lora 查图像 LoRA 目录；generate 出图；inpaint 局部重绘。'
+    + 'action=lora 查图像 LoRA 目录；generate 出图；inpaint 局部重绘（仅本机源）。'
     + 'refImages 的第 1 张是"被编辑的原图"（决定输出画布与编辑目标），最多 16 张；'
     + '不传 refImages 就走文生图。',
     {
       type: 'object',
       properties: {
         action: { type: 'string', enum: ['meta', 'lora', 'generate', 'inpaint'] },
+        /* ---- AI 源（generate 用） ---- */
+        sourceId: {
+          type: 'string',
+          enum: [...EXTERNAL_SOURCE_IDS, LOCAL_IMAGE_SOURCE],
+          description: 'AI 源：h3-image=本机（默认，支持 LoRA/局部重绘）/ seedream / nano-banana / openai-image。见 action=meta 的 sources',
+        },
+        model: {
+          type: 'string',
+          description: '按需指定模型名（外接源专用）：同一中转站的 baseUrl 下可指名用哪个模型，'
+            + '例如 openai-image 源上写 gemini-3-pro-image 或 seedream-5-5-261028。留空用该源配置里的默认模型',
+        },
         prompt: { type: 'string', description: '提示词（最长 4096 字符，超长会被拒绝而不是截断；建议详细完整）' },
         sizeId: { type: 'string', description: '尺寸 id（见 meta.sizes），默认 auto：有参考图时继承原图、否则 2048²' },
         width: { type: 'number', description: '显式宽（32 的倍数，与 height 必须同时给）' },
@@ -875,8 +910,26 @@ export function registerTools(ctx) {
           description: '画风锚借用范围：style-only=只借画法与质感（推荐）/ style+palette=连配色一起借',
         },
         compile: { type: 'boolean', description: '是否编译提示词（默认 true）。false = 按原文提交，排障用' },
+        aspect: { type: 'string', description: '画幅比例（3:4 / 16:9 …）；只在编译器展开时注入布局段' },
+        rawPrompt: { type: 'string', description: '直接给完整英文描述（≥40 词时不会被重写）；与 text 可同时给' },
+        lettering: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '画面上要出现的文字（逐字进引号）；给了就会从画风预设里剔掉"NO on-screen text"禁令',
+        },
+        negativeHints: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '要避免的东西（图像侧合法，会并进正面提示词）',
+        },
+        noText: { type: 'boolean', description: '显式声明画面无文字（默认 true；除非 lettering 非空）' },
+        styleAnchorStrength: {
+          type: 'string',
+          enum: ['light', 'medium', 'strong'],
+          description: '画风锚措辞力度（默认 medium）',
+        },
 
-        /* ---- action=inpaint 专用 ---- */
+        /* ---- action=inpaint 专用（仅本机源） ---- */
         sourceImage: { type: 'string', description: 'inpaint：源图（dataDir 相对路径或 dataURL）' },
         maskImage: { type: 'string', description: 'inpaint：mask 图（白色=重绘区域，尺寸必须与源图一致）' },
         inpaintMode: { type: 'string', enum: ['crop', 'full'], description: 'inpaint：crop=裁剪重绘再贴回（推荐，mask 外逐像素保真）/ full=全图 latent 混合' },
@@ -888,6 +941,10 @@ export function registerTools(ctx) {
         bboxH: { type: 'number', description: 'inpaint：mask 外接框高' },
         graded: { type: 'boolean', description: 'inpaint：分级重绘开关。mask 的灰度 = 该像素的重绘强度（1.0 全重绘，0.55 小幅修饰）' },
         gradedLevel: { type: 'string', enum: ['full', 'strong', 'medium', 'light', 'keep'], description: 'inpaint：分级档位（graded=true 时生效）。按实测校准：full=1.0 / strong=0.85 / medium=0.7 / light=0.55 / keep=0' },
+        cropPadding: { type: 'number', description: 'inpaint：bbox 外扩像素（默认 64，上限 4096）' },
+        cropMin: { type: 'number', description: 'inpaint：bbox 下限尺寸（只放大不缩小，默认 256）' },
+        cropMax: { type: 'number', description: 'inpaint：采样分辨率上限（裁剪块长边超过它就整块等比缩小，默认 1024）。大选区时调高它' },
+        fullCanvasTrim: { type: 'boolean', description: 'inpaint：full 模式下显式放行"源图非 32 倍数"（默认拒绝，因为 VAE 会居中裁边导致区域偏移）' },
       },
       required: ['action'],
       additionalProperties: false,
@@ -914,6 +971,17 @@ export function registerTools(ctx) {
           },
           sizes: IMAGE_SIZES_LIST,
           status: checkImageModels(cfg),
+          /** 图像 AI 源清单（本机 + 外接）；status 只反映配置完整性，不做网络探测 */
+          sources: IMAGE_SOURCES.map((s) => ({
+            ...sourceStatus(s.id, cfg),
+            default: s.id === 'h3-image',
+            models: s.models,
+            modelHint: s.modelHint,
+            needsKey: s.needsKey,
+            docs: s.docs,
+            capabilities: s.capabilities,
+          })),
+          selectedSourceId: imageSourceOf(cfg?.imageSourceId) ? String(cfg.imageSourceId) : 'h3-image',
           loraCategories: IMAGE_LORA_CATEGORIES,
           loraRoot: IMAGE_LORA_ROOT,
           hint: `图像 LoRA 放在 models/loras/${IMAGE_LORA_ROOT}/<分类目录>/；`
@@ -940,9 +1008,20 @@ export function registerTools(ctx) {
       }
 
       const wf = imageWorkflow();
-      if (!wf) throw new Error('WORKFLOW_MISSING: data/workflows/h3-image.json');
 
       if (a.action === 'inpaint') {
+        /**
+         * 局部重绘**只有本机链路**（Part 5）：云端 API 不支持"mask 逐像素保真"，
+         * 所以这里先拦下来，而不是让用户以为选了 Seedream 也能局部重绘。
+         */
+        const srcId = String(a.sourceId ?? a.imageSourceId ?? cfg?.imageSourceId ?? 'h3-image');
+        if (isExternalImageSource(srcId)) {
+          throw new Error(
+            `INPAINT_LOCAL_ONLY: 局部重绘只能用「本机 H3-Image」（外接源 ${srcId} 不支持按 mask 逐像素保真）。`
+            + '要去掉那块内容，请用外接源的图生图 + 提示词描述，或切回本机源。',
+          );
+        }
+        if (!wf) throw new Error('WORKFLOW_MISSING: data/workflows/h3-image.json');
         // 编排只有一份实现（services/inpaint-task.js）：校验→解析→尺寸→crop→建 job
         let prepared;
         try {
@@ -958,12 +1037,29 @@ export function registerTools(ctx) {
             bboxW: a.bboxW,
             bboxH: a.bboxH,
             ...(a.graded ? { graded: true, gradedLevel: a.gradedLevel } : {}),
-            ...(a.cropResolutionId || a.cropResolution
-              ? { crop: { resolutionId: a.cropResolutionId, baseResolution: a.cropResolution } }
+            ...(a.fullCanvasTrim ? { fullCanvasTrim: true } : {}),
+            ...(a.cropResolutionId || a.cropResolution || a.cropPadding || a.cropMin || a.cropMax
+              ? {
+                crop: {
+                  ...(a.cropResolutionId ? { resolutionId: a.cropResolutionId } : {}),
+                  ...(a.cropResolution != null ? { baseResolution: a.cropResolution } : {}),
+                  ...(a.cropPadding != null ? { padding: a.cropPadding } : {}),
+                  ...(a.cropMin != null ? { minCrop: a.cropMin } : {}),
+                  ...(a.cropMax != null ? { maxCrop: a.cropMax } : {}),
+                },
+              }
               : {}),
           }, cfg, { projectId: a.projectId ?? null });
         } catch (e) {
-          throw new Error(`${e?.code || 'INPAINT_BAD_REQUEST'}: ${String(e?.message || e).replace(/^[A-Z_]+:\s*/, '')}`);
+          /**
+           * 保留结构化 detail：REST 会把 `e.detail`（含 sourceSize/maskSize、
+           * mp/maxMP、missing 节点名）展开进响应，工具侧只拼字符串会让 Agent
+           * 拿不到这些字段，排障时只能靠猜。
+           */
+          const detailStr = e?.detail && typeof e.detail === 'object'
+            ? ` ${JSON.stringify(e.detail)}`
+            : '';
+          throw new Error(`${e?.code || 'INPAINT_BAD_REQUEST'}: ${String(e?.message || e).replace(/^[A-Z_]+:\s*/, '')}${detailStr}`);
         }
 
         const { job, req: req0, sourceAbs, maskAbs } = prepared;
@@ -991,19 +1087,64 @@ export function registerTools(ctx) {
       if (a.action !== 'generate') throw new Error(`UNKNOWN_ACTION: ${JSON.stringify(a.action)}`);
 
       /**
+       * ---- 源与参考图先解析 ----
+       *
+       * 参考图必须**先**解析：画风锚编号与参考图上限都依赖它的真实张数。
+       * 早期实现把编译放在最前、且从不调用 `appendStyleAnchors`，
+       * 于是 Agent 传的 `styleAnchorImages` 既不进图也不进提示词（实测）。
+       */
+      const sourceId = String(a.sourceId ?? a.imageSourceId ?? cfg?.imageSourceId ?? 'h3-image');
+      const external = isExternalImageSource(sourceId);
+      if (!imageSourceOf(sourceId)) {
+        throw new Error(`UNKNOWN_IMAGE_SOURCE: ${JSON.stringify(sourceId)} 不是已知的图像源`);
+      }
+      if (!external && !wf) throw new Error('WORKFLOW_MISSING: data/workflows/h3-image.json');
+
+      const refResolved = resolveImageEditRefs(a.refImages ?? [], cfg);
+      if (!refResolved.ok.length && refResolved.bad.length) {
+        throw new Error(
+          `REF_IMAGE_UNRESOLVED: ${refResolved.bad.map((b) => `${b.input}（${b.reason}）`).join('；')}`,
+        );
+      }
+      const anchored = appendStyleAnchors(refResolved.ok, a.styleAnchorImages ?? [], cfg);
+      const refsWithAnchors = anchored.refs;
+      if (external) {
+        try {
+          assertSourceReady(sourceId, cfg, {
+            refCount: refsWithAnchors.length,
+            model: String(a.model ?? '').trim(),
+          });
+        } catch (e) {
+          throw new Error(`${e?.code || 'IMAGE_SOURCE_NOT_CONFIGURED'}: ${String(e?.message || e).replace(/^[A-Z_]+:\s*/, '')}`);
+        }
+      }
+
+      /**
        * 提示词编译 —— 与 REST `/image/generate` 走**同一份**实现。
        *
        * Agent 最容易只给一句中文，而本地没有官方 prompt expander，
        * 不展开就会得到平庸结果。所以这里默认开启编译，规则完全复用。
+       *
+       * ⚠️ 字段必须与 REST **逐个对齐**：`styleAnchor` / `lettering` /
+       *    `negativeHints` / `noText` / `aspect` 少传一个，Agent 那条链路就
+       *    静默少一个能力，而 schema 里明明声明了（实测漏了 5 个）。
        */
       let compiled = null;
       if (a.compile !== false) {
         try {
           compiled = compileImagePrompt({
             text: a.text ?? '',
-            rawPrompt: a.rawPrompt ?? (a.text ? '' : (a.prompt ?? '')),
+            rawPrompt: a.rawPrompt ?? (a.text
+              ? (String(a.prompt ?? '').trim() ? a.prompt : '')
+              : (a.prompt ?? '')),
             styleId: a.styleId ?? 'none',
+            styleAnchor: a.styleAnchorImages?.length
+              ? { index: refResolved.ok.length + 1, mode: a.styleAnchorMode, strength: a.styleAnchorStrength }
+              : null,
             aspect: a.aspect,
+            lettering: a.lettering,
+            negativeHints: a.negativeHints,
+            noText: a.noText,
           });
           if (compiled.prompt) a.prompt = compiled.prompt;
         } catch (e) {
@@ -1013,27 +1154,29 @@ export function registerTools(ctx) {
 
       // 入参校验规则与 REST 共用同一份
       const req0 = validateImageRequest(a, cfg);
-      const refResolved = resolveImageEditRefs(req0.refImages ?? a.refImages ?? [], cfg);
-      if (!refResolved.ok.length && refResolved.bad.length) {
-        throw new Error(
-          `REF_IMAGE_UNRESOLVED: ${refResolved.bad.map((b) => `${b.input}（${b.reason}）`).join('；')}`,
-        );
-      }
 
       // 探测磁盘后再求解：不存在的 LoRA 必须被 rejected，不能静默 accepted
       const solvedLoras = solveImageLoras(req0.loras, {
         availableFiles: (await probeLoraFiles(cfg)).probed,
-        hasRefImages: refResolved.ok.length > 0,
+        hasRefImages: refsWithAnchors.length > 0,
       });
+
+      const refResolvedFinal = {
+        ...refResolved,
+        ok: refsWithAnchors,
+        styleAnchors: anchored.anchors,
+        firstStyleAnchorIndex: anchored.firstAnchorIndex,
+      };
 
       const warnings = [
         ...refResolved.bad.map((b) => `参考图未使用：${b.input}（${b.reason}）`),
         ...(refResolved.dropped ? [`参考图超出上限 ${refResolved.max}，忽略 ${refResolved.dropped} 张`] : []),
+        ...anchored.warnings,
         ...imageLoraWarnings(solvedLoras),
       ];
 
-      const { jobs, batchId, seeds } = await submitImageJobs({
-        body: a, cfg, ctx, req0, refResolved, solvedLoras, warnings, wf,
+      const { jobs, batchId, seeds, warnings: submitWarnings } = await submitImageJobs({
+        body: { ...a, sourceId }, cfg, ctx, req0, refResolved: refResolvedFinal, solvedLoras, warnings, wf,
       });
 
       return {
@@ -1041,12 +1184,16 @@ export function registerTools(ctx) {
         jobId: jobs[0].id,
         jobIds: jobs.map((j) => j.id),
         batchId,
+        sourceId,
+        external,
+        ...(a.model ? { model: String(a.model) } : {}),
         count: jobs.length,
-        mode: refResolved.ok.length ? 'edit' : 't2i',
-        refCount: refResolved.ok.length,
+        mode: refResolvedFinal.ok.length ? 'edit' : 't2i',
+        refCount: refResolvedFinal.ok.length,
+        styleAnchorCount: anchored.anchors.length,
         loraStack: solvedLoras.accepted.map((x) => `${x.name}@${x.appliedStrength}`),
         seed: seeds[0],
-        warnings,
+        warnings: submitWarnings ?? warnings,
         /** 编译器实际做了什么（用了哪个画风、是否注入反 3D、字符数） */
         ...(compiled ? {
           compiled: {

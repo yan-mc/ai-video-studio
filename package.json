@@ -1,10 +1,13 @@
 {
   "name": "@local/dsh-jiuzhang-studio",
-  "version": "4.1.0",
+  "version": "4.2.0",
   "private": true,
   "type": "module",
   "license": "UNLICENSED",
-  "description": "九章工作室 — DSH 本地 AI 视频工作室：智能分镜 / 渲染 V2（南风 V15，221 参数）/ 跨镜头续写 / 角色卡 / 素材库 / 3D 预演 / H3 与 H3-Image 双后端",
+  "engines": {
+    "dsh": "^0.3.0-rc.2"
+  },
+  "description": "九章工作室 — DSH 本地 AI 视频工作室：智能分镜 / 渲染 V2（南风 V15，221 参数）/ 跨镜头续写 / 角色卡 / 素材库 / 3D 预演 / H3 与 H3-Image 双后端 / 图像多 AI 源（本机 + Seedream + Nano Banana + OpenAI 兼容）",
   "exports": {
     ".": "./host/index.js",
     "./client": "./client.js",
@@ -27,6 +30,7 @@
     "app-dist/**",
     "skills/**",
     "data/workflows/*.json",
+    "docs/**",
     "README.md",
     "CHANGELOG.md",
     "LICENSE"

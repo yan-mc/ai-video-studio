@@ -5,6 +5,154 @@
 
 ---
 
+## 4.2.0 — 图像多 AI 源（外接 Seedream / Nano Banana / OpenAI 兼容）+ 图像链路审计修复（2026-12-11）
+
+> 主线是**新增「换 AI 源」**：图像生成不再只能走本机 H3-Image。
+> 同时把图像子系统逐条审计（提示词编译器 / LoRA 求解器 / 局部重绘）并修掉
+> 15 个**可从代码确证**的缺陷 —— 其中 5 个属于「功能看起来正常、实际没生效」。
+> 设计说明见 `docs/IMAGE-SOURCES.md`。
+
+### 一、图像多 AI 源（新增）
+
+- `host/services/image-sources/`：`registry.js`（源声明 + 能力矩阵 + 配置白名单）/
+  `config.js`（配置归一 / 前置校验 / 尺寸翻译）/ `adapters/{ark,gemini,openai}.js` /
+  `run.js`（执行编排）/ `index.js`（门面，业务层只 import 这里）
+- 四个源：`h3-image`（本机，默认）/ `seedream`（火山方舟）/ `nano-banana`（Gemini）/
+  `openai-image`（任意 OpenAI 兼容网关）
+- **能力差异显式声明**（LoRA / 局部重绘 / 负面提示词 / seed / 参考图上限 / 尺寸表达），
+  前端据此**隐藏**不支持的控件，而不是提交后被静默忽略
+- 三家 API 的协议要点全部按官方文档实现并**实测校验请求体**：
+  - Seedream：`size` 像素与档位**互斥** + 总像素 `[921600, 16777216]` /
+    宽高比 `[1/16,16]` 约束 → 超限自动退档位并写 warning；`response_format`
+    强制 `b64_json`（url 只保留 24h）；`watermark` 默认关
+  - Gemini：`responseModalities: ['IMAGE']`（只给 TEXT 会 400）、`imageSize`
+    区分大小写、`aspectRatio` 是枚举（未列出直接 400 → 吸附到最近枚举）；
+    安全拦截（`blockReason` / `IMAGE_SAFETY`）单独报 `IMAGE_SOURCE_BLOCKED`
+  - OpenAI 兼容：`b64_json` 与 `url` 两种回包都认；参考图被 400 拒时自动回退一次
+    纯文本请求并把原因写进 warnings
+- 尺寸翻译层 `normalizeSize()`：本机像素表 → 档位 / 宽高比 / 像素串；
+  `aspect`（吸附到常见比例，进提示词与枚举）与 `pixelAspect`（几何真值）分开
+- 配置：`imageSources` / `imageSourceId` 落盘键 + **嵌套白名单**
+  （`sanitizeImageSources`）、API Key 出口掩码 `***`、`***` 回填 = 保持不变、
+  registry↔config 二级白名单启动期断言（`assertSourceKeysInSync`）
+- REST：`/image/meta` 增 `sources` / `selectedSourceId`；`/image/generate` 支持
+  `sourceId`（未知源 400 + `valid` 清单，缺配置 503）
+- 工具：`studio_image` 增 `sourceId` + `aspect` / `rawPrompt` / `lettering` /
+  `negativeHints` / `noText` / `styleAnchorStrength`；`action=meta` 回 `sources`
+- 前端：图像页新增「AI 源」面板（源 / 模型 / 端点 / 能力徽章 / 未配置原因）；
+  设置页新增「图像 AI 源」分区（Key / 端点 / 模型 / 超时 / 尺寸覆盖 / 水印 / 参考图开关）
+- 外接源不支持 LoRA 时**明确告知**（"这些 LoRA 不会生效"），不是静默丢弃
+
+### 二、审计修复（可从代码确证）
+
+**致命（功能实际没生效）**
+
+1. **画风锚模块在真实链路上是死代码**（`routes/image.js` / `image-prompt/index.js`）：
+   编译器只认 `body.styleAnchor`，而前端只发 `styleAnchorImages` / `styleAnchorMode`。
+   图确实进了 `image_2`，但提示词里没有一句"只借画法、不要复制主体"——
+   正是 `style-anchor.js` 头注释描述的翻车场景。现在按参考图实际张数算编号。
+2. **`studio_image` 的 generate 分支漏传 5 个字段**（`tools.js`）：`styleAnchor` /
+   `lettering` / `negativeHints` / `noText` / `aspect` 全丢，`styleAnchorImages`
+   连图都不提交。schema 声明了却无消费者。
+3. **LoRA 总强度把 signed 滑块算进去**（`h3-image-lora.js`）：`画风 0.8 + 滑块 2`
+   = 2.8 > 硬上限 → **画风被剔除、滑块留下**，用户挂了画风却完全没生效。
+   视频侧同名函数早已排除 `signed`，图像侧没对齐。
+4. **同名不同目录的 LoRA 提交错文件**：按 basename 建映射、后写覆盖先写，
+   选 `h3img/30_style/anime.safetensors` 实际提交 `zz_video_pack/anime.safetensors`
+   （视频 LoRA）。现在先精确匹配原串，歧义时优先 `h3img/`。
+
+**高**
+
+5. `usedRaw` 路径把画风预设 / 文字 / 负面要求**全丢掉**：选吉卜力 + 给完整英文描述
+   → 画风完全没进文本，却仍报 `styleId: ghibli`。
+6. 纯英文片段的分类分支是**死代码**（`atoms.length === 0` 永不成立）：
+   `wide angle, soft rim light` 全被塞进主体段 →
+   `The main subject is wide angle shallow depth of field soft rim light.`
+7. 用户写「不要文字」反而把**无文字声明删掉**（`TEXT_MENTION_RE` 含"文字"），
+   主体段留下 `The main subject is a 不要出现任何文字.` → 海报必出乱码招牌。
+8. 画风预设自带 `NO subtitles, NO on-screen text.` 与用户指定的 lettering **同时出现**。
+9. 新海诚预设与反 3D 追加句**直接对立**（`no lens flare bloom` vs 它自己的
+   `intense lens flare and bloom`）—— 该条改为显式 id 白名单。
+10. 字符数三处标准不一致（编译器 / lint / 路由）→ lint 假警报、编译后超长被 400。
+    现在 `sanitize` 与 `normalizeImagePrompt` 同规则（都剥 Markdown）。
+11. 未知 `styleId` 静默降级为"不选画风"且无提示（`ghiblii` → 无画风串、
+    `anti3dApplied: null` 看起来一切正常）。
+12. `海报 / 产品图 / 漫画格` 被 `ADJ_EXTRA` 遮蔽 → 用途段永远为空，
+    主体段只剩 `The main subject is a.`（悬空冠词病句）。
+
+**中 / 低**
+
+13. 局部重绘羽化按 `baseResolution` 算而不是**实际采样长边**（`maxCrop` 封顶时羽化
+    偏大 1.5–2 倍，正是"贴边选区一圈矩形过渡带"）。
+14. `meta.sampleCanvas` 用 bbox 重算覆盖了正确的 `crop.sampleCanvas`（含 padding 的块），
+    同一请求的提交摘要与执行结果**是两个值**；`grow` 在分级模式下仍报 16（无该节点）。
+15. 局部重绘 `meta.applied` **不落盘**（`runJob` 只写 status/outputs/warnings）→
+    "这次为什么接缝硬"事后无据可查；`params.progress` 在终结时被快照整体覆盖
+    → 前端进度从 85% 跳回 null。
+16. `strength: 'Strong'` / `strength: 1` 静默回落 medium 且零 warning；
+    `gradedLevel: ''` 静默当 full。
+17. 全黑 mask 被误诊为"格式不支持"→ 落到面积估算分支、提交后才由 vendor 抛
+    `INPAINT_EMPTY_MASK`（白等一轮）。现在提交前拦。
+18. `mode: 'full'` 时与本次无关的 `crop.*` 仍被校验 → 合法 full 请求被 400 拦下。
+19. `minCrop`/`maxCrop` 用四舍五入对齐 → 下限被改小（`minCrop=300 → 288`，语义相反）。
+20. `sampleCanvasFor` 缺 `round` → 与 vendor 的 `int(round(...))` 差 32px。
+21. 局部重绘模板节点类型不符时静默跳过赋值 → 提交字面量 `{{VAE_NAME}}`，
+    错误指向"模型列表"而不是"模板被改坏"。
+22. `validateImageRequest` 把 `strength: null/''` 变 0（`Number(null)===0`）→
+    求解器夹到分类下限并报假"夹紧"；与局部重绘侧语义不一致。
+23. LoRA 文件校验用 `size > 0` 做开关 → ComfyUI 可达但 loras 为空时整段失效；
+    求解器不校验 `isImageLora` → 视频 LoRA 被当图像 LoRA 接受。
+24. `stackDecay` 可在夹紧之后把强度压到分类下限之下（`0.2 × 0.6 = 0.12`）。
+25. lint 主体词表只有 8 个 → 完整的 samurai 描述被判"缺少主体"；
+    只剥 ASCII 引号 → `「营业中」` 被当成"引号外中文"。
+26. 正则在时钟上误判画幅（`10:30` → `a vertical 10:30 frame`）；复数只对整串生效
+    （`two young womans`）；介词全局去重拆坏句子（`on a city at night a rooftop`）。
+27. 局部重绘工具入口缺 `cropPadding` / `cropMin` / `cropMax` / `fullCanvasTrim`，
+    而报错文案又要求传 `fullCanvasTrim` —— 该出口对 Agent 不存在。
+
+### 三、破坏性变更
+
+- **无。** `backendId` 仍是 `h3-image`，源记在 `params.sourceId`；不传 `sourceId`
+  的行为与 4.1 完全一致。
+- 新增配置键 `imageSources` / `imageSourceId`（默认空，不影响存量配置）。
+
+### 五、实机验证（apiyi.com 中转站）追加修复
+
+用真实中转站（OpenAI 兼容协议同时挂载 `seedream-5-5-261028` 与 `gemini-3-pro-image`）
+跑完整的人设拆解流程，暴露并修掉 4 个只有真机才看得见的缺陷：
+
+| # | 缺陷 | 根因 | 影响 |
+|---|---|---|---|
+| 1 | **`sizeId` 对外接源完全无效** | `submitImageJobs` 只把 `req0.width/height` 传下去，未显式给时是 0，适配器一律退到 2048² | 选 1600×2400 竖构图，实际出 2048² 方图 |
+| 2 | **上游 JPEG 被标成 `.png`** | OpenAI 兼容通道把 `mime` 写死 `'image/png'` | 产物扩展名与内容不符，ffmpeg / 图片头解析会当坏文件 |
+| 3 | **`watermark` 从没发出去** | 只有 Ark 通道发了该字段，OpenAI 兼容通道漏了（配置里却声明了） | 出图右下角烧 "AI generated" 角标，污染附近像素（肤色跑偏） |
+| 4 | **Gemini 比例从像素反推** | `2368×1792` 的几何真值是 37:28，吸附后偏成 1:1 | 4:3 请求出 1024² 方图，`imageConfig.aspectRatio` 形同虚设 |
+
+- 新增**按需 model 覆盖**（`studio_image` 的 `model` / REST body 的 `model`）：
+  一条 baseUrl 可同时供多家模型，不必为每个模型各配一个源
+- 新增 `sniffMimeFromBytes`（魔数判定，`common.js` 唯一实现）与 `decodeImageItem`
+- Gemini 适配器识别**中转站的 CDN URL 回包形态**（`parts[].text` 里是图片 URL，
+  不是 inlineData）——只认 inlineData 会把成功的请求判成"没有图"
+- `aspectFromSizeId()`：比例从**尺寸表 id** 取并吸附常见比例，不再从像素倒推
+
+### 六、端到端产物（人设拆解实战）
+
+按"不要一次直出"的社区经验执行 5 步，全部走本插件的 AI 源通道（未用本机 H3-Image）：
+
+1. Seedream 出正面立绘（原立绘为参考，白底、日式现代数字动画）
+2. Seedream 最小改动迭代（只改指定部位，其余保持）
+3. Seedream 以**原立绘 + 正面定稿**双参考出侧视
+4. 同法出背面（修正"披风被长发切成两片"的生成错误）
+5. Seedream 出两张**不同角度**面部近景（正面微侧 / 三分之四侧）
+6. 最后由 ffmpeg 拼合（本脚本独立完成，非模型生成）：
+
+- 三张全身图按**内容包围盒**对齐（不是按整图）→ 等高、同底线
+- 背景归一化：源图底色实测 253/254 而非 255，`colorkey` + 全局 `colorlevels`
+  消除"每张图一圈可见灰框"
+- 版式：上排 正面 / 侧形 / 背面 + 中文标签，右侧上下两张面部近景，2752×1536
+
+---
+
 ## 4.1.0 — 画风锚通道 + 图像提示词编译器 + 分级重绘（2026-11-26）
 
 > 补齐三件此前完全缺失的能力：**用参考图控画风**、**中文/短需求自动展开成完整描述**、
